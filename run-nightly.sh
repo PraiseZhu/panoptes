@@ -21,6 +21,7 @@
 #   --trigger     who started this run, recorded as run.trigger: event (on-merge trigger) | catch-up | manual.
 #                 Default: manual; --catch-up defaults to catch-up (its children get --trigger catch-up).
 #   --date        Asia/Shanghai calendar day to report on (default: yesterday in Shanghai)
+#   --repo        target owner/repo for nightly or catch-up (default: xindong/mivo-canvas-plugin)
 #   --pr N        test only these PRs (repeatable); otherwise discovery picks
 #                 open PRs updated that day + PRs merged that day (all authors)
 #   --limit N     test at most N discovered PRs
@@ -110,11 +111,13 @@ resolve_out() {
 }
 
 # --wait-lock [SECONDS]: wait for the single-instance lock instead of exiting 75 (default 14400 = 4h).
-# Consumed here; --out is made absolute (resolve_out); everything else is passed to the Node CLI unchanged.
+# Consumed here; --out is made absolute (resolve_out), --repo is forwarded to each QA CLI entry point.
 WAIT_LOCK=""
 CATCH_UP=""
 PRIORITY=""
 TRIGGER=""
+TARGET_REPO="xindong/mivo-canvas-plugin"
+REPO_ARGS=()
 ARGS=()
 while (( $# )); do
   case "$1" in
@@ -132,6 +135,12 @@ while (( $# )); do
     --wait-lock=*)
       WAIT_LOCK="${1#--wait-lock=}"
       [[ "$WAIT_LOCK" =~ ^[0-9]+$ ]] || { echo "--wait-lock needs whole seconds" >&2; exit 1; } ;;
+    --repo|--repo=*)
+      if [[ "$1" == --repo ]]; then TARGET_REPO="${2:-}"; else TARGET_REPO="${1#--repo=}"; fi
+      [[ "$TARGET_REPO" =~ ^[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || { echo "--repo needs owner/repo" >&2; exit 1; }
+      [[ -z "${REPO_ARGS[0]:-}" ]] || { echo "--repo can only be supplied once" >&2; exit 1; }
+      [[ "$1" != --repo ]] || shift
+      REPO_ARGS=(--repo "$TARGET_REPO") ;;
     --out)
       if [[ -n "${2:-}" && "$2" != --* ]]; then ARGS+=(--out "$(resolve_out "$2")"); shift; else ARGS+=("$1"); fi ;;
     --out=*) ARGS+=(--out "$(resolve_out "${1#--out=}")") ;;
@@ -272,12 +281,13 @@ env_failed() {
   [[ "$out" = /* ]] || out="$PWD/$out"
   [[ -e "$out" ]] && out="${out%.json}.env-failed-$(date +%Y%m%dT%H%M%S).json"
   mkdir -p "$(dirname "$out")"
-  WHY="$why" DATE="$date_arg" OUT="$out" ARGS_JSON="$(printf '%s\n' "${@:2}" | json_list)" MISSING_JSON="$(json_list <<<"$MISSING_AFTER")" \
+  WHY="$why" DATE="$date_arg" OUT="$out" TARGET_REPO="$TARGET_REPO" \
+  ARGS_JSON="$(printf '%s\n' "${@:2}" ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} | json_list)" MISSING_JSON="$(json_list <<<"$MISSING_AFTER")" \
   BOOT_LOG="$BOOT_LOG" python3 - <<'PY' || echo "[panoptes] could not write the failure report either" >&2
 import json, os, datetime
 missing = json.loads(os.environ["MISSING_JSON"])
 doc = {
-  "schema_version": "1.0", "date": os.environ["DATE"], "repo": "xindong/mivo-canvas-plugin",
+  "schema_version": "1.0", "date": os.environ["DATE"], "repo": os.environ["TARGET_REPO"],
   "generated_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
   "run": {"id": "env-failed-" + datetime.datetime.now().strftime("%Y%m%dT%H%M%S"), "mode": "env-failed", "args": json.loads(os.environ["ARGS_JSON"])},
   "prs": [],
@@ -350,7 +360,7 @@ if [[ -n "$CATCH_UP" ]]; then
     case "$a" in
       --create-issues) [[ -n "$ALLOW_ISSUES" ]] && CU_ARGS+=(--create-issues) ;;
       --no-issues) ;;
-      *) echo "--catch-up takes only --wait-lock, --trigger and --create-issues / --no-issues (got '$a')" >&2; exit 1 ;;
+      *) echo "--catch-up takes only --wait-lock, --trigger, --repo and --create-issues / --no-issues (got '$a')" >&2; exit 1 ;;
     esac
   done
   # catch-up writes no report of its own: the bootstrap status file is not needed (exec would skip the EXIT trap)
@@ -363,7 +373,7 @@ if [[ -n "$CATCH_UP" ]]; then
   export PANOPTES_RUN_NIGHTLY="$PANOPTES_DIR/run-nightly.sh"
   ctl "run-nightly catch-up started" "\"exitCode\":null"
   rc=0
-  node --disable-warning=ExperimentalWarning src/cli.mjs catch-up --wait-lock "${WAIT_LOCK:-14400}" --trigger "$TRIGGER" ${CU_ARGS[@]+"${CU_ARGS[@]}"} || rc=$?
+  node --disable-warning=ExperimentalWarning src/cli.mjs catch-up --wait-lock "${WAIT_LOCK:-14400}" --trigger "$TRIGGER" ${CU_ARGS[@]+"${CU_ARGS[@]}"} ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} || rc=$?
   exit "$rc"
 fi
 
@@ -432,7 +442,7 @@ LOG="$ARGUS_ROOT/logs/nightly-$(date +%Y%m%dT%H%M%S).log"
 # used, and lowering the 8 GB threshold would weaken the rule; it is only logged (slot_balloon_mb).
 mem_avail_kb() { slot_mem_avail_kb; }
 GATE_PRS=(); prev=""; for a in "$@"; do [[ "$prev" == --pr ]] && GATE_PRS+=("$a"); [[ "$a" == --pr=* ]] && GATE_PRS+=("${a#--pr=}"); prev="$a"; done
-DOCS_CHECK=(); (( ${#GATE_PRS[@]} == 1 )) && DOCS_CHECK=(timeout 60 node --disable-warning=ExperimentalWarning src/cli.mjs docs-only --pr "${GATE_PRS[0]}")
+DOCS_CHECK=(); (( ${#GATE_PRS[@]} == 1 )) && DOCS_CHECK=(timeout 60 node --disable-warning=ExperimentalWarning src/cli.mjs docs-only --pr "${GATE_PRS[0]}" ${REPO_ARGS[@]+"${REPO_ARGS[@]}"})
 slot_mem_gate ${DOCS_CHECK[@]+"${DOCS_CHECK[@]}"}
 GATE_SWAP_FREE_MB=$(( $(slot_swap_free_kb || echo 0) / 1024 ))
 if [[ "$GATE_LOW_SWAP" == 1 ]]; then   # 10-28 PM: swap free < 4G (or none) -> alert, run by memory only with at most 1 shard
@@ -471,7 +481,7 @@ esac
 echo "[panoptes] code: $PANOPTES_DIR ($(git -C "$PANOPTES_DIR" rev-parse --short HEAD 2>/dev/null || echo '?'))  data: $QA_HOME  log: $LOG" >&2
 # Lower priority so the box stays responsive
 rc=0
-nice -n 10 node --disable-warning=ExperimentalWarning src/cli.mjs nightly "$@" 2> >(tee -a "$LOG" >&2) | tee -a "$LOG" "$RUN_TMP/nightly-result.json" || rc=$?
+nice -n 10 node --disable-warning=ExperimentalWarning src/cli.mjs nightly "$@" ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} 2> >(tee -a "$LOG" >&2) | tee -a "$LOG" "$RUN_TMP/nightly-result.json" || rc=$?
 python3 "$PANOPTES_DIR/pi/bin/qa_standard.py" finish --state "${PI_STATE:-$QA_HOME/pi}" --file "$FLEET_RUN" --rc "$rc" --result "$RUN_TMP/nightly-result.json" --manifest "$ARGUS_ROOT/qa-fleet-run-manifest.json" || rc=3
 FLEET_FINISHED=1
 exit "$rc"
