@@ -8,7 +8,7 @@
 //   node src/cli.mjs once                  跑完下一个排队任务即退出（手动验收）
 //   node src/cli.mjs notify --text "..."   用 Doki 给主人发一条消息
 //   node src/cli.mjs doctor                只读自检（GitHub / 模型 / 飞书 / 磁盘）
-//   node src/cli.mjs nightly [--date YYYY-MM-DD] [--pr N ...] [--limit N] [--no-review] [--no-ai-tests] [--skip-step ID ...] [--out PATH] [--no-reuse] [--pr-timeout MIN] [--deadline HH:MM] [--write-merged | --no-write-merged] [--write-open] [--no-issues | --create-issues] [--trigger event|catch-up|manual] [--burst-cutoff [HH:MM]] [--no-step-cache] [--quota-pool test|production] [--fresh-review]
+//   node src/cli.mjs nightly [--repo owner/name] [--date YYYY-MM-DD] [--pr N ...] [--limit N] [--no-review] [--no-ai-tests] [--skip-step ID ...] [--out PATH] [--no-reuse] [--pr-timeout MIN] [--deadline HH:MM] [--write-merged | --no-write-merged] [--write-open] [--no-issues | --create-issues] [--trigger event|catch-up|manual] [--burst-cutoff [HH:MM]] [--no-step-cache] [--quota-pool test|production] [--fresh-review]
 //                                          Linux 夜间 QA：上海时区前一天的 PR → reports/YYYY-MM-DD.json（默认不写 GitHub）
 //   node src/cli.mjs catch-up [--wait-lock S] [--repo owner/name] [--trigger catch-up|manual|event] [--create-issues]   补测昨天+今天（上海）合并但 reports/merged 缺口的 PR（由 run-nightly.sh --catch-up 调用）
 //   node src/cli.mjs store-merged --from REPORT [--pr N ...]   把 --out 运行里测完的已合并 PR 存进 reports/merged/（旧文件 → history/PR-N.vN.json）
@@ -44,10 +44,17 @@ const opt = (name, dflt = null) => {
   return i >= 0 ? rest[i + 1] : dflt
 }
 
+const repoOption = () => {
+  const repo = opt('repo')
+  if (flag('repo') && !/^[\w.-]+\/[\w.-]+$/.test(repo ?? '')) throw new Error('--repo 需要 owner/repo')
+  return repo
+}
+
 async function main() {
   for (const d of ALL_DIRS) mkdirSync(d, { recursive: true })
   switch (cmd) {
     case 'nightly': {
+      const repo = repoOption()
       // 被终止时先收掉子进程组（bwrap 自带 --die-with-parent，git 等直接子进程靠这里）
       for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => { killAllActive(); process.exit(143) })
       const many = (name) => rest.flatMap((a, i) => (a === `--${name}` ? [rest[i + 1]] : []))
@@ -73,7 +80,7 @@ async function main() {
       // --quota-pool test|production：模型额度池（默认 manual → test，event / catch-up → production）；--fresh-review：不复用缓存的审查结论
       const quotaPool = opt('quota-pool') ?? process.env.ARGUS_QUOTA_POOL ?? null
       if (rest.includes('--quota-pool') && !['test', 'production'].includes(quotaPool)) throw new Error('--quota-pool 需要 test 或 production')
-      const { file, report } = await runNightly({ quotaPool, freshReview: flag('fresh-review'), trigger, deadlineKind, date, prs, out, reuseMerged: !flag('no-reuse'), limit: opt('limit') ? Number(opt('limit')) : null, noReview: flag('no-review'), noAiTests: flag('no-ai-tests'), skipSteps: many('skip-step'), createIssues: flag('create-issues'), writeMerged: flag('write-merged') ? true : flag('no-write-merged') ? false : undefined, writeOpen: flag('write-open'), prTimeoutMin: prTimeout != null ? Number(prTimeout) : null, deadline })
+      const { file, report } = await runNightly({ repo, quotaPool, freshReview: flag('fresh-review'), trigger, deadlineKind, date, prs, out, reuseMerged: !flag('no-reuse'), limit: opt('limit') ? Number(opt('limit')) : null, noReview: flag('no-review'), noAiTests: flag('no-ai-tests'), skipSteps: many('skip-step'), createIssues: flag('create-issues'), writeMerged: flag('write-merged') ? true : flag('no-write-merged') ? false : undefined, writeOpen: flag('write-open'), prTimeoutMin: prTimeout != null ? Number(prTimeout) : null, deadline })
       console.log(JSON.stringify({ report: file, date: report.date, prs: report.prs.map((p) => ({ number: p.number, severity: p.severity, verdict: p.verdict })), system_health: report.system_health.status }, null, 2))
       if (report.system_health.status === 'failed') process.exitCode = 3
       return
@@ -81,13 +88,14 @@ async function main() {
     case 'docs-only': {
       // docs-only --pr N [--repo R]：退出 0 = 这个 PR 只改了文档（risk class A，不跑测试）；查不到或不是 → 1。run-nightly.sh 内存门用（10-27）
       const n = Number(opt('pr')); if (!Number.isInteger(n) || n <= 0) throw new Error('--pr 需要正整数')
-      process.exitCode = docsOnlyOf(opt('repo', 'xindong/mivo-canvas-plugin'))({ number: n }) ? 0 : 1
+      process.exitCode = docsOnlyOf(repoOption() ?? 'xindong/mivo-canvas-plugin')({ number: n }) ? 0 : 1
       return
     }
     case 'catch-up': {
       const waitLock = Number(opt('wait-lock', 14400))
       if (!Number.isInteger(waitLock) || waitLock < 0) throw new Error('--wait-lock 需要整秒数')
-      const repo = opt('repo', 'xindong/mivo-canvas-plugin')
+      const targetRepo = repoOption()
+      const repo = targetRepo ?? 'xindong/mivo-canvas-plugin'
       if (flag('create-issues') && flag('no-issues')) throw new Error('--create-issues 与 --no-issues 不能同时使用')
       // 子运行带上 --create-issues 只在调用方同时导出了 ARGUS_ALLOW_ISSUES=1 时才有效（run-nightly.sh 负责把关）
       const createIssues = flag('create-issues') && process.env.ARGUS_ALLOW_ISSUES === '1'
@@ -96,7 +104,7 @@ async function main() {
       const runOne = (pr) => {
         if (logFd == null) logFd = openSync(join(LOGS_DIR, `catch-up-${shIso().slice(0, 19).replace(/[-:]/g, '')}.log`), 'a')
         process.stdout.write(`[catch-up] PR #${pr.number} (${pr.day}, ${pr.gap.reason}) …\n`)
-        return runNightlyFor(pr, { waitLock, log: logFd, createIssues, trigger })
+        return runNightlyFor(pr, { repo: targetRepo, waitLock, log: logFd, createIssues, trigger })
       }
       const r = catchUp({ repo, runOne, docsOnly: docsOnlyOf(repo) })
       if (r.status === 'ran') { r.trigger = trigger; r.create_issues = createIssues }

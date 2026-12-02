@@ -233,13 +233,13 @@ export function recentGiveUps({ reportsDir = REPORTS_DIR, now = Date.now(), with
 }
 
 // 实际调用 run-nightly.sh（由 run-nightly.sh --catch-up 设置 PANOPTES_RUN_NIGHTLY）
-export function catchUpChildArgs(pr, { script, waitLock = 14400, reportsDir = REPORTS_DIR, createIssues = false, trigger = 'catch-up' } = {}) {
+export function catchUpChildArgs(pr, { script, repo, waitLock = 14400, reportsDir = REPORTS_DIR, createIssues = false, trigger = 'catch-up' } = {}) {
   const out = join(catchUpDir(reportsDir), `PR-${pr.number}.json`)
-  return [script, '--pr', String(pr.number), '--date', pr.day, '--write-merged', '--wait-lock', String(waitLock), createIssues ? '--create-issues' : '--no-issues', '--trigger', trigger, '--out', out]
+  return [script, '--pr', String(pr.number), '--date', pr.day, '--write-merged', '--wait-lock', String(waitLock), createIssues ? '--create-issues' : '--no-issues', '--trigger', trigger, '--out', out, ...(repo ? ['--repo', repo] : [])]
 }
-export function runNightlyFor(pr, { script = process.env.PANOPTES_RUN_NIGHTLY, waitLock = 14400, reportsDir = REPORTS_DIR, log = null, createIssues = false, trigger = 'catch-up' } = {}) {
+export function runNightlyFor(pr, { script = process.env.PANOPTES_RUN_NIGHTLY, repo, waitLock = 14400, reportsDir = REPORTS_DIR, log = null, createIssues = false, trigger = 'catch-up' } = {}) {
   if (!script) throw new Error('PANOPTES_RUN_NIGHTLY not set (use run-nightly.sh --catch-up)')
-  const args = catchUpChildArgs(pr, { script, waitLock, reportsDir, createIssues, trigger })
+  const args = catchUpChildArgs(pr, { script, repo, waitLock, reportsDir, createIssues, trigger })
   // 子进程只在开 issue 时才拿到 ARGUS_ALLOW_ISSUES=1
   const env = { ...process.env, PANOPTES_CATCH_UP_CHILD: '1' }
   if (!createIssues) delete env.ARGUS_ALLOW_ISSUES
