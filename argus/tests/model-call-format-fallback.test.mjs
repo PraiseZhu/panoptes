@@ -65,7 +65,7 @@ test('bad_json/empty review triggers exactly one retry with gpt-6-sol and record
   assert.equal(out.status, 'ok')
   assert.equal(out.model, REVIEW_FALLBACK_MODEL)
   assert.deepEqual({ from: out.fallback.from, to: out.fallback.to, ok: out.fallback.ok }, { from: LLM_MODEL, to: REVIEW_FALLBACK_MODEL, ok: true })
-  assert.match(logs.join('\n'), /retrying once with openai\/gpt-6-sol/)
+  assert.match(logs.join('\n'), new RegExp(`retrying once with ${REVIEW_FALLBACK_MODEL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
 })
 
 // 10-30 (#95) 起 chat 把「模型回空」单独标成 kind=empty、并带上 finish_reason（mingqa-review-empty-content.test.mjs 钉住的），

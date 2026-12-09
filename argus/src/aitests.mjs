@@ -1,8 +1,9 @@
-// AI 补写针对性测试：分诊说「涉及」、但现有检查覆盖不到的方面，让 gpt-6-luna 用项目自己的测试框架补写测试。
+// AI 补写针对性测试：分诊说「涉及」、但现有检查覆盖不到的方面，让默认模型用项目自己的测试框架补写测试。
 // 每个补测都要带一个「植入错误」：测试在当前代码上通过、植入错误后失败，才算有效；否则丢弃。
 // 补测发现的问题在试运行期只记「拿不准，要你看」，不自动提 issue。
 import ts from 'typescript'
 import { AI_TEST_INVALID_ZH, classifyAiTestFailure, readValidationResult, toSyntaxEvidence } from './ai-test-validator.mjs'
+import { resolveLlmModel, reasoningEffortFor } from './config.mjs'
 import { aiUsageToday, addAiUsage } from './db.mjs'
 import { globToRegExp, TEST_HELPER_RE } from './classify.mjs'
 import { toDimensionLabel, stepExercises } from './matrix.mjs'
@@ -10,7 +11,6 @@ import { prTestDimensions } from './pr-tests.mjs'
 import { redact, toShanghaiDay, truncate, jsonObjectBody, log } from './util.mjs'
 import { toChatCompletionsUrl, fetchRetryingNetwork, isNetworkError } from './util.mjs'
 
-const MODEL = 'openai/gpt-6-luna'
 const EFFORT = { B: 'high', C: 'xhigh' }
 const DAILY_CAP = Number(process.env.ARGUS_AITEST_DAILY_CAP ?? 20)
 const MAX_TESTS = 2 // Mac 流程（control.mjs）的默认值；夜间流程按 aiTestCaps().maxTestsPerCall 传入
@@ -165,6 +165,8 @@ export async function generateTargetedTests({ db, secrets, riskClass, pr, files,
     sources.length ? `被测源文件开头（函数签名、要读的配置字段；测试传入的对象要给全这些字段）：${sources.map((x) => `\n--- ${x.file}\n${toSourceHead(x.head)}`).join('\n')}` : null,
     '按系统提示的格式只输出一个 json 对象。',
   ].filter((x) => x != null).join('\n\n'))
+  const model = resolveLlmModel()
+  let effort = reasoningEffortFor(model, EFFORT[riskClass])
   try {
     const attempts = []
     const request = async (maxCompletionTokens) => {
@@ -173,16 +175,24 @@ export async function generateTargetedTests({ db, secrets, riskClass, pr, files,
         attempts.push({ status: null, finish_reason: null, total_tokens: null, ms: Date.now() - started, timed_out: false, ...fields })
       }
       try {
-        const body = jsonObjectBody({ model: MODEL, reasoning_effort: EFFORT[riskClass], response_format: { type: 'json_object' }, max_completion_tokens: maxCompletionTokens, messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }] })
-        const resp = await fetchRetryingNetwork(fetchImpl, toChatCompletionsUrl(secrets.ARGUS_LLM_BASE_URL), () => ({
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${secrets.ARGUS_LLM_API_KEY}` },
-          body,
-          signal: AbortSignal.timeout(Math.max(30_000, Math.floor(Number(timeoutMs)) || 30_000)),
-        }), { delayMs: netRetryDelayMs, sleep, deadline })
-        const data = await resp.json().catch(() => ({}))
-        if (quota) quota.consume('ai-test', data?.usage?.total_tokens ?? 0)
-        else addAiUsage(db, day, data?.usage?.total_tokens ?? 0)
+        const send = async () => {
+          const body = jsonObjectBody({ model, ...(effort ? { reasoning_effort: effort } : {}), response_format: { type: 'json_object' }, max_completion_tokens: maxCompletionTokens, messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }] })
+          const resp = await fetchRetryingNetwork(fetchImpl, toChatCompletionsUrl(secrets.ARGUS_LLM_BASE_URL), () => ({
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${secrets.ARGUS_LLM_API_KEY}` },
+            body,
+            signal: AbortSignal.timeout(Math.max(30_000, Math.floor(Number(timeoutMs)) || 30_000)),
+          }), { delayMs: netRetryDelayMs, sleep, deadline })
+          const data = await resp.json().catch(() => ({}))
+          if (quota) quota.consume('ai-test', data?.usage?.total_tokens ?? 0)
+          else addAiUsage(db, day, data?.usage?.total_tokens ?? 0)
+          return { resp, data }
+        }
+        let { resp, data } = await send()
+        if (!resp.ok && resp.status === 400 && effort && /reasoning_effort/i.test(String(data?.error?.message ?? ''))) {
+          effort = undefined
+          ;({ resp, data } = await send())
+        }
         const parsed = parseModelJson(data)
         record({ status: resp.status, finish_reason: parsed.finish_reason ?? null, total_tokens: data?.usage?.total_tokens ?? null })
         return { resp, data, parsed }
@@ -206,11 +216,11 @@ export async function generateTargetedTests({ db, secrets, riskClass, pr, files,
       logRetry()
       if (!resp.ok) return done({ status: 'error', reasonZh: `length 重试请求失败：模型网关返回 ${resp.status}`, tests: [] })
     }
-    if (!parsed.ok) return done({ status: 'error', retryable: parsed.finish_reason !== 'length', reasonZh: parsed.reasonZh, finish_reason: parsed.finish_reason, usage: data?.usage ?? null, model: MODEL, tests: [] })
+    if (!parsed.ok) return done({ status: 'error', retryable: parsed.finish_reason !== 'length', reasonZh: parsed.reasonZh, finish_reason: parsed.finish_reason, usage: data?.usage ?? null, model, tests: [] })
     const raw = parsed.value
     const tests = toValidTests(raw, { profile, gaps, maxTests, uncovered, handoffIds: handoffCases.map((c) => c.id) })
     const offered = Array.isArray(raw?.tests) ? raw.tests.length : 0
-    return done({ status: tests.length ? 'ok' : 'empty', reasonZh: tests.length ? null : 'AI 没写出可用的测试', tests, offered, rejected_by_validation: Math.max(0, offered - tests.length), usage: data?.usage ?? null, model: MODEL })
+    return done({ status: tests.length ? 'ok' : 'empty', reasonZh: tests.length ? null : 'AI 没写出可用的测试', tests, offered, rejected_by_validation: Math.max(0, offered - tests.length), usage: data?.usage ?? null, model })
   } catch (err) {
     // 原地重试 5 次后仍连不上网关（fetch failed / 连接被重置 / DNS 临时失败）：没用掉模型额度，还有调用次数就下一轮再试（夜间另补 1 轮，不计 maxCalls，见 nightly runAiTests）（#1008 10-17 重跑时遇到）；超时不重试
     const network = isNetworkError(err)

@@ -17,7 +17,7 @@
 //   node src/cli.mjs prune-quota-keys [--dry-run] [--backup PATH]   删掉不再读的旧额度计数键（gen:* / jev:* / 裸日期），先 VACUUM INTO 备份
 //   node src/cli.mjs assemble --date D --out PATH --from FILE ... [--order N,N]   多份报告合成 full-D.json
 import { mkdirSync } from 'node:fs'
-import { loadRegistry, loadSecrets } from './config.mjs'
+import { loadRegistry, loadSecrets, resolveLlmModel } from './config.mjs'
 import { openDb, countByStatus, getMeta } from './db.mjs'
 import { serve, pollOnce, diskFreeGb, processNextOnce } from './control.mjs'
 import { sendDailyReport, sendNotice } from './daily.mjs'
@@ -230,9 +230,10 @@ async function main() {
       const secrets = loadSecrets()
       const reg = loadRegistry()
       const me = await currentIdentity(reg.issueRepo, reg.owner.login).catch((e) => ({ error: e.message }))
+      const model = resolveLlmModel()
       const llm = secrets.ARGUS_LLM_BASE_URL
-        ? await fetch(`${secrets.ARGUS_LLM_BASE_URL.replace(/\/$/, '')}/v1/models`, { headers: { authorization: `Bearer ${secrets.ARGUS_LLM_API_KEY}` }, signal: AbortSignal.timeout(20_000) })
-          .then(async (r) => ({ status: r.status, hasLuna: JSON.stringify(await r.json()).includes('openai/gpt-6-luna') }))
+        ? await fetch(`${secrets.ARGUS_LLM_BASE_URL.replace(/\/v1\/?$|\/$/, '')}/v1/models`, { headers: { authorization: `Bearer ${secrets.ARGUS_LLM_API_KEY}` }, signal: AbortSignal.timeout(20_000) })
+          .then(async (r) => ({ status: r.status, model, hasModel: JSON.stringify(await r.json()).includes(model) }))
           .catch((e) => ({ error: e.message }))
         : { error: '未配置' }
       console.log(JSON.stringify({

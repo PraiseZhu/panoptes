@@ -28,18 +28,25 @@ os.replace(tmp, f)
 PY
 }
 gh_app_env() {
-  local dir="$1" st="$2" tool v tok own
+  local dir="$1" st="$2" target_repo="${3:-xindong/mivo-canvas-plugin}" tool v tok own app_mode=""
   tool="${PANOPTES_GHTOKEN:-$dir/pi/bin/ghtoken.py}"
   unset PRAISE_QA_GH_TOKEN PRAISE_QA_GH_REPOS PRAISE_QA_GH_OWN_TOKEN
-  if [[ ! -f "$st/gh-app-enabled" || ! -f "$st/gh-app-nightly-enabled" ]]; then
-    gh_app_alert "$st"; export GH_TOKEN="${GITHUB_TOKEN:-}"; return 0
+  if [[ -f "$st/gh-app-enabled" && -f "$st/gh-app-nightly-enabled" ]]; then
+    app_mode=1
+  elif [[ -n "${PRAISE_QA_APP_KEY:-}${GITHUB_PRAISE_QA_APP_KEY:-}${ARGUS_GH_APP_KEY:-}" ]]; then
+    app_mode=1
   fi
-  tok="$(python3 "$tool" token xindong/mivo-canvas-plugin)" && [[ "$tok" == ghs_* ]] || { echo "gh app token unavailable for xindong/mivo-canvas-plugin: not running on the PAT (rm \$PI_STATE/gh-app-nightly-enabled to roll back)" >&2; gh_app_alert "$st" "ghtoken.py token xindong/mivo-canvas-plugin failed"; return 1; }
-  own="$(python3 "$tool" token PraiseZhu/pr-qa-agent-deploy)" && [[ "$own" == ghs_* ]] || { echo "gh app token unavailable for PraiseZhu/*: not running on the PAT (rm \$PI_STATE/gh-app-nightly-enabled to roll back)" >&2; gh_app_alert "$st" "ghtoken.py token PraiseZhu/pr-qa-agent-deploy failed"; return 1; }
+  if [[ -z "$app_mode" ]]; then
+    gh_app_alert "$st"; export GH_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"; return 0
+  fi
+  tok="$(python3 "$tool" token "$target_repo")" && [[ "$tok" == ghs_* ]] || { echo "gh app token unavailable for $target_repo: not running on the PAT" >&2; gh_app_alert "$st" "ghtoken.py token $target_repo failed"; return 1; }
+  own="$(python3 "$tool" token PraiseZhu/pr-qa-agent-deploy)" && [[ "$own" == ghs_* ]] || { echo "gh app token unavailable for PraiseZhu/*: not running on the PAT" >&2; gh_app_alert "$st" "ghtoken.py token PraiseZhu/pr-qa-agent-deploy failed"; return 1; }
   for v in $(compgen -e); do
+    # Keep GITHUB_PACKAGES_READ_TOKEN for the setup/install step only (runner.mjs never leaks it to test steps)
+    [[ "$v" == "GITHUB_PACKAGES_READ_TOKEN" ]] && continue
     case "${!v}" in ghp_*|github_pat_*|gho_*|ghu_*) unset "$v" ;; esac
   done
   unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
   gh_app_alert "$st"
-  export GH_TOKEN="$tok" PRAISE_QA_GH_TOKEN="$tok" PRAISE_QA_GH_REPOS="xindong/mivo-canvas-plugin" PRAISE_QA_GH_OWN_TOKEN="$own"
+  export GH_TOKEN="$tok" PRAISE_QA_GH_TOKEN="$tok" PRAISE_QA_GH_REPOS="$target_repo" PRAISE_QA_GH_OWN_TOKEN="$own"
 }

@@ -25,6 +25,7 @@ export function log(level, msg, fields = {}) {
 // redaction：对外（issue / 飞书 / 模型）文本统一过一遍
 
 const REDACTIONS = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '<private-key>'],
   [/gh[pousr]_[A-Za-z0-9]{20,}/g, '<token>'],
   [/github_pat_[A-Za-z0-9_]{20,}/g, '<token>'],
   [/sk-[A-Za-z0-9_-]{16,}/g, '<key>'],

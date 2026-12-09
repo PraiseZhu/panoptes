@@ -162,6 +162,7 @@ export function stepEnv(runDir, profile) {
     UV_LINK_MODE: 'clone',
     MIVO_ASSET_STORE_DIR: join(runDir, 'assets'),
     ...(process.env.PLAYWRIGHT_BROWSERS_PATH ? { PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH } : {}),
+    ...(process.env.MISE_DATA_DIR ? { MISE_DATA_DIR: process.env.MISE_DATA_DIR, MISE_CACHE_DIR: join(runDir, 'mise-cache'), MISE_STATE_DIR: join(runDir, 'mise-state'), MISE_CONFIG_DIR: join(runDir, 'mise-config') } : {}),
     ...extra,
     // 沙箱浏览器固定 prefers-reduced-motion（scripts/chromium-linux.sh 把 CHROMIUM_FLAGS 接到命令行）：#1384 起 Mivo 平滑镜头在
     // 沙箱 headless 里收敛不到 harness 严格等待的视口值，减弱动效后往返 2/2 通过（kiro-p1-1102 / rerun-1384-rm）。回滚：qa-misattrib-off
@@ -306,7 +307,8 @@ function sandboxed(argv, runDir, profile, stepRo = []) {
   if (mode === 'disabled-by-profile' || mode === 'env-only') return argv
   if (mode === 'missing') throw new Error(process.platform === 'darwin' ? '本机没有 sandbox-exec，拒绝在无隔离的情况下跑测试' : '本机没有 bubblewrap（bwrap），拒绝在无隔离的情况下跑测试；装 bubblewrap 或显式设置 ARGUS_ALLOW_UNSANDBOXED=1')
   if (mode === 'bwrap') {
-    const extraRo = [process.env.PLAYWRIGHT_BROWSERS_PATH, join(CODE_DIR, 'node_modules'), ...(profile.sandboxReadOnly ?? []), ...stepRo]
+    const miseBinDir = process.env.PANOPTES_MISE_BIN ? dirname(process.env.PANOPTES_MISE_BIN) : null
+    const extraRo = [process.env.PLAYWRIGHT_BROWSERS_PATH, process.env.MISE_DATA_DIR, miseBinDir, join(CODE_DIR, 'node_modules'), ...(profile.sandboxReadOnly ?? []), ...stepRo]
     // ARGUS_SANDBOX_EXTRA_RW：冒号分隔的额外读写目录（测试夹具用；生产不设）
     const extraRw = (process.env.ARGUS_SANDBOX_EXTRA_RW ?? '').split(':').filter(Boolean)
     return [BWRAP, ...bwrapArgs(runDir, { extraRo, extraRw, chdir: join(runDir, 'src') }), '--', ...argv]
@@ -425,12 +427,25 @@ function readTestReport(step, res, src, runDir, vars, execution) {
   }
 }
 
-// step.passEnv：只给这一步、从 nightly 自己的环境（secrets.env 经 run-nightly.sh 导出）透传的变量名，
+// step.passEnv：只给这一步、从 nightly 自己的环境（agent-secret run 或 secrets.env 经 run-nightly.sh 导出）透传的变量名，
 // 例如接口探针的测试账号。值不进命令行、不进 spec 文件、不进日志；没有设置的不传。
 export function passEnvFor(step, env = process.env) {
   const out = {}
   for (const k of step.passEnv ?? []) if (/^[A-Z0-9_]+$/.test(k) && env[k]) out[k] = env[k]
   return out
+}
+
+// 私有包只读凭证接口（仅限 kind === 'setup' 步骤，不注入任何测试步骤，也不把明文令牌写入磁盘）：
+// 在 runDir 下写只含环境变量占位符的 packages.npmrc，再把 NODE_AUTH_TOKEN 仅注入这一步的环境。
+export function setupPackagesAuth(step, runDir, env = process.env) {
+  if (!step || step.kind !== 'setup' || !step.npmPackagesTokenEnv) return {}
+  const key = step.npmPackagesTokenEnv
+  if (!/^[A-Z0-9_]+$/.test(key)) return {}
+  const token = env[key]
+  if (typeof token !== 'string' || !token) return {}
+  const npmrc = join(runDir, 'packages.npmrc')
+  writeFileSync(npmrc, '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n', { mode: 0o600 })
+  return { NPM_CONFIG_USERCONFIG: npmrc, NODE_AUTH_TOKEN: token }
 }
 
 // step.binary：步骤需要的宿主程序（例如 gitleaks）。按 env 变量 → 候选路径 → PATH 查找；找到就以 ${var} 代入命令，
@@ -541,7 +556,7 @@ export async function runSteps(profile, src, runDir, { stepIds = null, execution
       if (step.coverage.kind !== 'v8') cmd.push(...vitestCoverageArgs(covDir))
     }
     const argv = sandboxed(cmd, runDir, profile, bin.ro)
-    const stepVars = { ...passEnvFor(step), ...Object.fromEntries(Object.entries(step.env ?? {}).map(([k, v]) => [k, subst(v, runDir, vars)])), ...(v8Dir ? { NODE_V8_COVERAGE: v8Dir } : {}) }
+    const stepVars = { ...passEnvFor(step), ...setupPackagesAuth(step, runDir), ...Object.fromEntries(Object.entries(step.env ?? {}).map(([k, v]) => [k, subst(v, runDir, vars)])), ...(v8Dir ? { NODE_V8_COVERAGE: v8Dir } : {}) }
     // step.envUnset：这一步不要继承的公共变量（例如单测要求 MIVO_ASSET_STORE_DIR 未设置）
     const stepEnvBase = { ...env, TMPDIR: stepTmpDir(env.TMPDIR ?? tmpdir(), step.id) }
     const stepTmp = stepEnvBase.TMPDIR

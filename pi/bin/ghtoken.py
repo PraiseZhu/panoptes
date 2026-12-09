@@ -16,6 +16,7 @@ import base64, calendar, fcntl, json, os, re, subprocess, sys, tempfile, time, u
 APP_ID_DEFAULT = "5055491"
 INSTALLATIONS = {
     "PraiseZhu/panoptes": 164262283,
+    "xindong/cindy-mivo-plugin": 178486896,
     "xindong/mivo-canvas-plugin": 178486896,
     "aj0928/aj0928-handoff": 178902423,            # 11-05: installation 178902423 (aj0928 all repos; only this handoff repo is routed)
     "zhongxingtian-ai/handover-mivo": 178909971,  # 11-05: installation 178909971 (selected repos)
@@ -34,6 +35,7 @@ class MintError(RuntimeError): pass
 # 11-04 #217 follow-up: the shared redaction (outbound clip_err / _redact use it). A bare 40-hex is only masked after a key= / key:
 # label: unlabelled 40-hex strings are commit shas in normal log lines and stay readable.
 _MASKS = [
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "<private-key>"),
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@"), r"\1***@"),                           # scheme://user:tok@ / tok@, any case
     (re.compile(r"(?i)\b(authorization\s*:\s*(?:basic|bearer|token)\s+)\S+"), r"\1***"),         # Authorization headers
     (re.compile(r"(?i)\b(x-access-token\s*[:=]\s*)[^\s@]+"), r"\1***"),                         # x-access-token:<tok> outside a URL
@@ -47,8 +49,22 @@ def mask(s):
     s = TOKEN_RE.sub(lambda m: m.group(1) + "_***", str(s))
     for rx, rep in _MASKS: s = rx.sub(rep, s)
     return s
-def _app_id(): return os.environ.get("PRAISE_QA_APP_ID") or APP_ID_DEFAULT
-def _key(): return os.environ.get("PRAISE_QA_KEY") or "/home/box/.secrets/praise-qa/app.pem"
+def _app_id():
+    return (os.environ.get("PRAISE_QA_APP_ID")
+            or os.environ.get("GITHUB_PRAISE_QA_APP_ID")
+            or os.environ.get("ARGUS_GH_APP_ID")
+            or APP_ID_DEFAULT)
+def _key_env():
+    raw = (os.environ.get("PRAISE_QA_APP_KEY")
+           or os.environ.get("GITHUB_PRAISE_QA_APP_KEY")
+           or os.environ.get("ARGUS_GH_APP_KEY")
+           or "").strip()
+    if not raw: return ""
+    return raw if "\n" in raw else raw.replace("\\n", "\n")
+def _key():
+    return (os.environ.get("PRAISE_QA_KEY")
+            or os.environ.get("ARGUS_GH_APP_KEY_FILE")
+            or os.path.expanduser("~/.secrets/praise-qa/app.pem"))
 def _cache_dir(): return os.environ.get("PRAISE_QA_CACHE") or os.path.expanduser("~/.cache/praise-qa")
 def _api(): return (os.environ.get("PRAISE_QA_API") or "https://api.github.com").rstrip("/")
 
@@ -62,12 +78,24 @@ def _b64(b): return base64.urlsafe_b64encode(b).rstrip(b"=")
 
 
 def jwt(now=None):
-    """RS256 App JWT. The key file is read by openssl only."""
+    """RS256 App JWT. Key comes from env (via pipe fd, never touching disk or argv) or a key file."""
     now = int(now or time.time())
     head = _b64(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
     body = _b64(json.dumps({"iat": now - 60, "exp": now + 540, "iss": _app_id()}, separators=(",", ":")).encode())
     msg = head + b"." + body
-    r = subprocess.run(["openssl", "dgst", "-sha256", "-sign", _key()], input=msg, capture_output=True, timeout=30)
+    pem = _key_env()
+    if pem:
+        r_fd, w_fd = os.pipe()
+        try:
+            os.write(w_fd, pem.encode("utf-8"))
+            os.close(w_fd); w_fd = -1
+            r = subprocess.run(["openssl", "dgst", "-sha256", "-sign", f"/dev/fd/{r_fd}"],
+                               input=msg, pass_fds=(r_fd,), capture_output=True, timeout=30)
+        finally:
+            if w_fd >= 0: os.close(w_fd)
+            os.close(r_fd)
+    else:
+        r = subprocess.run(["openssl", "dgst", "-sha256", "-sign", _key()], input=msg, capture_output=True, timeout=30)
     if r.returncode: raise MintError(f"openssl could not sign the App JWT (rc={r.returncode}): {mask(r.stderr.decode(errors='replace'))[:200]}")
     return (msg + b"." + _b64(r.stdout)).decode()
 

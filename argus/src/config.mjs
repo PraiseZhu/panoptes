@@ -108,22 +108,85 @@ export function validateDimensions(name, prof) {
   }
 }
 
-// secrets.env：KEY=VALUE，每行一个；文件权限必须是 0600
-export function loadSecrets(path = SECRETS_FILE) {
-  if (!existsSync(path)) return {}
-  const mode = statSync(path).mode & 0o777
-  if (mode & 0o077) throw new Error(`secrets 文件权限过宽：${mode.toString(8)}，期望 600`)
+// secrets.env（可选）：KEY=VALUE，每行一个；存在时文件权限必须是 0600。
+// CindyCloud 上不落地 secrets.env，由 agent-secret run 把密钥直接注入进程环境变量；环境变量优先于文件。
+const ENV_SECRET_KEYS = [
+  'ARGUS_LLM_BASE_URL', 'ARGUS_LLM_API_KEY',
+  'QA_LLM_BASE_URL', 'QA_LLM_API_KEY', 'LITELLM_CINDY_BASE_URL',
+  'ARGUS_GH_APP_ID', 'ARGUS_GH_APP_INSTALLATION_ID', 'ARGUS_GH_APP_SLUG',
+  'ARGUS_GH_APP_KEY', 'ARGUS_GH_APP_KEY_FILE',
+  'PRAISE_QA_APP_ID', 'PRAISE_QA_APP_INSTALLATION_ID', 'PRAISE_QA_APP_SLUG',
+  'PRAISE_QA_APP_KEY', 'PRAISE_QA_KEY',
+  'GITHUB_PRAISE_QA_APP_ID', 'GITHUB_PRAISE_QA_APP_KEY',
+  'ARGUS_TYPESAFE_API_KEY',
+  'ARGUS_FEISHU_APP_ID', 'ARGUS_FEISHU_APP_SECRET', 'ARGUS_FEISHU_OPEN_ID',
+  'MIVO_FEISHU_APP_ID', 'MIVO_FEISHU_APP_SECRET',
+  'GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PACKAGES_READ_TOKEN',
+  'MIVO_QA_TEST_TOKEN', 'MIVO_QA_TEST_USER', 'MIVO_QA_TEST_PASSWORD',
+  'MIVO_QA_TEST_TOKEN_URL', 'MIVO_QA_TEST_CLIENT_ID', 'MIVO_QA_TEST_SCOPE',
+]
+
+export function normalizePem(raw) {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  return trimmed.includes('\n') ? trimmed : trimmed.replace(/\\n/g, '\n')
+}
+
+export function loadSecrets(path = SECRETS_FILE, env = process.env) {
   const out = {}
-  for (const line of readFileSync(path, 'utf8').split('\n')) {
-    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/)
-    if (m) out[m[1]] = m[2].replace(/^["']|["']$/g, '')
+  if (path && existsSync(path)) {
+    const mode = statSync(path).mode & 0o777
+    if (mode & 0o077) throw new Error(`secrets 文件权限过宽：${mode.toString(8)}，期望 600`)
+    for (const line of readFileSync(path, 'utf8').split('\n')) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/)
+      if (m) out[m[1]] = m[2].replace(/^["']|["']$/g, '')
+    }
+  }
+  if (env && typeof env === 'object') {
+    for (const k of ENV_SECRET_KEYS) {
+      const v = env[k]
+      if (typeof v === 'string' && v.length > 0) out[k] = v
+    }
   }
   return withSecretAliases(out)
 }
 
-// Linux 夜间 QA 的凭证文件用 QA_LLM_*（与 ming-qa 共用）；映射到 Argus 内部名，已有的 ARGUS_* 优先
-const SECRET_ALIASES = { ARGUS_LLM_BASE_URL: 'QA_LLM_BASE_URL', ARGUS_LLM_API_KEY: 'QA_LLM_API_KEY' }
+// Linux 夜间 QA / CindyCloud 环境变量名与 Argus 内部名的映射，已有的 ARGUS_* 优先
+const SECRET_ALIASES = {
+  ARGUS_LLM_BASE_URL: ['QA_LLM_BASE_URL', 'LITELLM_CINDY_BASE_URL'],
+  ARGUS_LLM_API_KEY: ['QA_LLM_API_KEY'],
+  ARGUS_GH_APP_ID: ['PRAISE_QA_APP_ID', 'GITHUB_PRAISE_QA_APP_ID'],
+  ARGUS_GH_APP_INSTALLATION_ID: ['PRAISE_QA_APP_INSTALLATION_ID'],
+  ARGUS_GH_APP_SLUG: ['PRAISE_QA_APP_SLUG'],
+  ARGUS_GH_APP_KEY: ['PRAISE_QA_APP_KEY', 'GITHUB_PRAISE_QA_APP_KEY'],
+  ARGUS_GH_APP_KEY_FILE: ['PRAISE_QA_KEY'],
+}
 export function withSecretAliases(out) {
-  for (const [argusKey, alias] of Object.entries(SECRET_ALIASES)) if (!out[argusKey] && out[alias]) out[argusKey] = out[alias]
+  for (const [argusKey, aliases] of Object.entries(SECRET_ALIASES)) {
+    if (out[argusKey]) continue
+    for (const alias of aliases) {
+      if (out[alias]) { out[argusKey] = out[alias]; break }
+    }
+  }
   return out
+}
+
+// 默认模型改为 CindyCloud 白名单模型；可用 ARGUS_LLM_MODEL 覆盖
+export const DEFAULT_LLM_MODEL = 'deepseek/deepseek-flash:discount'
+export function resolveLlmModel(env = process.env) {
+  return env?.ARGUS_LLM_MODEL || DEFAULT_LLM_MODEL
+}
+
+// 不同模型家族对 reasoning_effort 参数的支持不同：
+// - openai/*：支持 low/medium/high/xhigh，原样透传
+// - anthropic/*：不支持 xhigh，最高收敛到 high
+// - deepseek/* 及国产模型（xiaomi/qwen/z-ai 等）：不传 reasoning_effort，避免网关 400
+const NO_REASONING_EFFORT_RE = /^(?:deepseek|xiaomi|qwen|z-ai|moonshot|moonshotai|tencent|minimax|doubao|bytedance|alibaba)\//i
+export function reasoningEffortFor(model, effort) {
+  if (!effort) return undefined
+  const m = String(model ?? '')
+  if (NO_REASONING_EFFORT_RE.test(m)) return undefined
+  if (/^anthropic\//i.test(m)) return effort === 'xhigh' ? 'high' : effort
+  return effort
 }

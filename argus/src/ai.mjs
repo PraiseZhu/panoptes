@@ -1,10 +1,9 @@
 // AI 只做「人话解读 + 未覆盖风险提示 + 失败解释」，不参与通过/失败判定
 import { redact, truncate, tail, toShanghaiDay, jsonObjectBody } from './util.mjs'
 import { toChatCompletionsUrl, fetchRetryingNetwork, isNetworkError, waitWithinBudget, budgetLeftMs, NET_OUTER_WAIT_MS, sleep as realSleep } from './util.mjs'
+import { resolveLlmModel, reasoningEffortFor } from './config.mjs'
 import { aiUsageToday, addAiUsage } from './db.mjs'
 
-const MODEL = 'openai/gpt-6-luna'
-// 公司网关的 gpt-6-luna 最高只支持 xhigh（max 实测被拒），C 类用 xhigh
 const EFFORT = { B: 'high', C: 'xhigh' }
 const DAILY_CALL_CAP = Number(process.env.ARGUS_AI_DAILY_CAP ?? 40)
 const DIFF_CHAR_CAP = 60_000
@@ -69,10 +68,12 @@ export async function analyzePr({ db, secrets, riskClass, pr, files, profile, re
 
   const started = Date.now()
   const deadline = now() + maxMs
+  const model = resolveLlmModel()
+  let effort = reasoningEffortFor(model, EFFORT[riskClass])
   try {
-    const body = jsonObjectBody({
-      model: MODEL,
-      reasoning_effort: EFFORT[riskClass],
+    const makeBody = () => jsonObjectBody({
+      model,
+      ...(effort ? { reasoning_effort: effort } : {}),
       response_format: { type: 'json_object' },
       max_completion_tokens: 12_000,
       messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }],
@@ -83,7 +84,7 @@ export async function analyzePr({ db, secrets, riskClass, pr, files, profile, re
         resp = await fetchRetryingNetwork(fetchImpl, toChatCompletionsUrl(secrets.ARGUS_LLM_BASE_URL), () => ({
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${secrets.ARGUS_LLM_API_KEY}` },
-          body,
+          body: makeBody(),
           signal: AbortSignal.timeout(Math.max(1, Math.floor(Math.min(8 * 60_000, budgetLeftMs(deadline, now))))),
         }), { delayMs: retryDelayMs, sleep, deadline, now })
       } catch (err) {
@@ -95,6 +96,11 @@ export async function analyzePr({ db, secrets, riskClass, pr, files, profile, re
       const tokens = data?.usage?.total_tokens ?? 0
       if (quota) quota.consume('pr-summary', tokens)
       else addAiUsage(db, day, tokens)
+      if (!resp.ok && resp.status === 400 && effort && /reasoning_effort/i.test(String(data?.error?.message ?? ''))) {
+        effort = undefined
+        attempt--
+        continue
+      }
       if (resp.ok || !isTransientGatewayError(resp.status, data?.error?.message) || attempt === PR_SUMMARY_ATTEMPTS) break
       if (!await waitWithinBudget(Math.max(0, Math.floor(retryDelayMs * attempt)), { sleep, deadline, now })) break
     }
@@ -103,8 +109,8 @@ export async function analyzePr({ db, secrets, riskClass, pr, files, profile, re
     const parsed = JSON.parse(data.choices?.[0]?.message?.content ?? '{}')
     return {
       status: 'ok',
-      model: MODEL,
-      effort: EFFORT[riskClass],
+      model,
+      effort: effort ?? null,
       tokens,
       ms: Date.now() - started,
       summaryZh: redact(String(parsed.summaryZh ?? '')).slice(0, 120),

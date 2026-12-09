@@ -1,6 +1,6 @@
 // ming-qa 集成：
 // 1) 白盒 / 灰盒 / 黑盒三个测试维度（每个检查步骤归到其一，profile 可用 step.box 显式指定）；
-// 2) ming-qa 的独立代码审查（qa-code-reviewer）：按它的审查关注点让 gpt-6-luna 读 PR 改动，
+// 2) ming-qa 的独立代码审查（qa-code-reviewer）：按它的审查关注点让默认模型读 PR 改动，
 //    产出 ming-qa 规定格式的 code-review.json，再用 ming-qa 自己的 `qa_agent.py assert-code-review` 门禁校验。
 // LLM 只做审查提示；测试的通过/失败仍由真实执行决定。
 import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from 'node:fs'
@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { redact, truncate, jsonObjectBody, tail, toChatCompletionsUrl, fetchRetryingNetwork, isNetworkError, waitWithinBudget, budgetLeftMs, NET_OUTER_WAIT_MS, sleep as realSleep } from './util.mjs'
+import { resolveLlmModel, reasoningEffortFor } from './config.mjs'
 import { CODE_DIR, CACHE_DIR } from './paths.mjs'
 import { withoutHandoff } from './classify.mjs'
 import { loadSeverityStandard } from './severity.mjs'
@@ -15,9 +16,9 @@ import { qaMisattribOff } from './misattrib-flag.mjs'
 
 export const MINGQA_DIR = process.env.ARGUS_MINGQA_DIR ?? join(CODE_DIR, '..', 'ming-qa') // panoptes: submodule next to argus/
 const QA_AGENT = () => join(MINGQA_DIR, 'skills/quality-assurance-agent/scripts/qa_agent.py')
-export const LLM_MODEL = process.env.ARGUS_LLM_MODEL ?? 'openai/gpt-6-luna'
-// 审查模型回空 / 非 JSON（bad_json）时，只换这个模型再试一次（默认审查模型不变）。#1340 上 luna 连续两次回空
-export const REVIEW_FALLBACK_MODEL = 'openai/gpt-6-sol'
+export const LLM_MODEL = resolveLlmModel()
+// 审查模型回空 / 非 JSON（bad_json）时，只换这个白名单模型再试一次（默认审查模型不变）
+export const REVIEW_FALLBACK_MODEL = process.env.ARGUS_REVIEW_FALLBACK_MODEL || 'xiaomi/mimo-v2.6-pro'
 
 // 网关对 anthropic/* 不支持 response_format json_object（400：Anthropic structured output requires json_schema）。
 // anthropic/* 且调用方给了 schema → 发 json_schema；没给 schema 就用一个只要求是对象的宽松 schema；其余模型照旧 json_object
@@ -113,8 +114,9 @@ let samplingSupported = true
 export const REVIEW_MAX_MS = 20 * 60_000
 // select(parsed)：调用方从 parseModelJson 的结果里挑要用的对象，返回 { json, loose, all } 或 null（null = 按「不是 JSON」处理，照常重试）。
 // 不传就用 parseModelJson 的结果（复核会话：多个对象都要，见 review-verify.mjs）
-export async function chat({ secrets, messages, effort = 'high', model = LLM_MODEL, timeoutMs = 8 * 60_000, attempts = 2, netAttempts = 3, fetchImpl = fetch, netRetryDelayMs = 2000, sleep = realSleep, now = Date.now, maxMs = REVIEW_MAX_MS, select = null, schema = null }) {
+export async function chat({ secrets, messages, effort = 'high', model = resolveLlmModel(), timeoutMs = 8 * 60_000, attempts = 2, netAttempts = 3, fetchImpl = fetch, netRetryDelayMs = 2000, sleep = realSleep, now = Date.now, maxMs = REVIEW_MAX_MS, select = null, schema = null }) {
   const responseFormat = responseFormatFor(model, schema)
+  let effectiveEffort = reasoningEffortFor(model, effort)
   // 输入里没有 json 网关必回 400：发之前就拦下，不进重试
   try { jsonObjectBody({ response_format: responseFormat, messages }) } catch (err) { return { ok: false, error: { kind: 'config', message: err.message } } }
   const deadline = now() + maxMs
@@ -128,7 +130,7 @@ export async function chat({ secrets, messages, effort = 'high', model = LLM_MOD
       const resp = await fetchRetryingNetwork(fetchImpl, toChatCompletionsUrl(secrets.ARGUS_LLM_BASE_URL), () => ({
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${secrets.ARGUS_LLM_API_KEY}` },
-        body: jsonObjectBody({ model, reasoning_effort: effort, response_format: responseFormat, max_completion_tokens: 16_000, messages, ...(samplingSupported ? REVIEW_SAMPLING : {}) }),
+        body: jsonObjectBody({ model, ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}), response_format: responseFormat, max_completion_tokens: 16_000, messages, ...(samplingSupported ? REVIEW_SAMPLING : {}) }),
         signal: AbortSignal.timeout(Math.max(1, Math.floor(Math.min(Number(timeoutMs) || 1, budgetLeftMs(deadline, now))))),
       }), { delayMs: netRetryDelayMs, sleep, deadline, now })
       // 回包读不出来（网关 200 但 body 不是 JSON，或根本没有 choices）单独算一类：这时候模型可能根本没被调到，
@@ -137,6 +139,7 @@ export async function chat({ secrets, messages, effort = 'high', model = LLM_MOD
       if (!resp.ok) {
         lastErr = { kind: 'http', status: resp.status, message: redact(String(data?.error?.message ?? '')).slice(0, 300) }
         if (resp.status === 400 && samplingSupported && /temperature|seed/i.test(String(data?.error?.message ?? ''))) { samplingSupported = false; i--; continue }
+        if (resp.status === 400 && effectiveEffort && /reasoning_effort/i.test(String(data?.error?.message ?? ''))) { effectiveEffort = undefined; i--; continue }
         if (resp.status >= 500 || resp.status === 429) continue
         return { ok: false, error: lastErr }
       }
@@ -375,7 +378,7 @@ export async function codeReview({ secrets, pr, files, results, failedChecks = [
   // 模型回复是宽松 JSON（多个对象连写 / 围栏）时取最后一个带 findings 数组的对象；没有就按解析失败处理（pickReviewJson）
   const messages = [{ role: 'system', content: reviewSystemPrompt(std) }, { role: 'user', content: user }]
   const callChat = deps.chat ?? chat
-  const primary = deps.model ?? LLM_MODEL
+  const primary = deps.model ?? resolveLlmModel()
   let res = await callChat({ secrets, effort: REVIEW_EFFORT, model: primary, messages, select: pickReviewJson })
   let fallback = null
   // 主审查模型回空 / 非 JSON → 换 REVIEW_FALLBACK_MODEL 再试一次（只一次）；备用也不行就把原始错误按原样返回。
