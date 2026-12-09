@@ -18,7 +18,7 @@ process.env.ARGUS_SECRETS_FILE = join(workRoot, 'does-not-exist.env')
 
 const { loadSecrets, normalizePem } = await import('../src/config.mjs')
 const { appConfig, appFor, gitTokenFor, resetAppSession, PRAISE_QA_APP_ID } = await import('../src/github.mjs')
-const { setupPackagesAuth, stepEnv } = await import('../src/runner.mjs')
+const { setupPackagesAuth, stepEnv, runSteps, sandboxed } = await import('../src/runner.mjs')
 const { redact } = await import('../src/util.mjs')
 
 const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
@@ -114,25 +114,26 @@ test('redact: 日志与错误文本脱敏 PEM 私钥、ghs 令牌与 sk- 密钥'
   assert.match(cleaned, /<key>/)
 })
 
-test('setupPackagesAuth: 私有包令牌仅注入 setup 安装步骤，npmrc 不含明文，测试步骤拿不到', (t) => {
+test('setupPackagesAuth: 私有包令牌仅注入 setup 安装步骤，npmrc 只引用 ${GITHUB_PACKAGES_READ_TOKEN}，测试步骤拿不到', (t) => {
   const runDir = mkdtempSync(join(tmpdir(), 'argus-pkg-auth-'))
   t.after(() => rmSync(runDir, { recursive: true, force: true }))
   const secretToken = 'ghp_privatepkgreadonlytoken123456'
   const fakeEnv = { GITHUB_PACKAGES_READ_TOKEN: secretToken }
 
   const setupStep = { id: 'install', kind: 'setup', npmPackagesTokenEnv: 'GITHUB_PACKAGES_READ_TOKEN' }
-  const authEnv = setupPackagesAuth(setupStep, runDir, fakeEnv)
-  assert.equal(authEnv.NODE_AUTH_TOKEN, secretToken)
-  assert.ok(authEnv.NPM_CONFIG_USERCONFIG.endsWith('packages.npmrc'))
-  const npmrcContent = readFileSync(authEnv.NPM_CONFIG_USERCONFIG, 'utf8')
-  assert.equal(npmrcContent, '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n')
+  const auth = setupPackagesAuth(setupStep, runDir, { env: fakeEnv })
+  assert.equal(auth.env.GITHUB_PACKAGES_READ_TOKEN, secretToken)
+  assert.ok(auth.env.NPM_CONFIG_USERCONFIG.endsWith('packages.npmrc'))
+  assert.deepEqual(auth.wrapArgv(['mise', 'run', 'install:canvas']), ['mise', 'run', 'install:canvas'])
+  const npmrcContent = readFileSync(auth.env.NPM_CONFIG_USERCONFIG, 'utf8')
+  assert.equal(npmrcContent, '//npm.pkg.github.com/:_authToken=${GITHUB_PACKAGES_READ_TOKEN}\n')
   assert.ok(!npmrcContent.includes(secretToken), 'npmrc must never contain plaintext token')
 
   // Non-setup test steps must NEVER receive the private package token
   const productStep = { id: 'canvas-unit', kind: 'product', npmPackagesTokenEnv: 'GITHUB_PACKAGES_READ_TOKEN' }
-  assert.deepEqual(setupPackagesAuth(productStep, runDir, fakeEnv), {})
+  assert.deepEqual(setupPackagesAuth(productStep, runDir, { env: fakeEnv }).env, {})
   const qualityStep = { id: 'verify-canvas', kind: 'quality', npmPackagesTokenEnv: 'GITHUB_PACKAGES_READ_TOKEN' }
-  assert.deepEqual(setupPackagesAuth(qualityStep, runDir, fakeEnv), {})
+  assert.deepEqual(setupPackagesAuth(qualityStep, runDir, { env: fakeEnv }).env, {})
 
   // Shared stepEnv never inherits GITHUB_PACKAGES_READ_TOKEN or NODE_AUTH_TOKEN
   const prev = process.env.GITHUB_PACKAGES_READ_TOKEN
@@ -144,6 +145,125 @@ test('setupPackagesAuth: 私有包令牌仅注入 setup 安装步骤，npmrc 不
   } finally {
     if (prev === undefined) delete process.env.GITHUB_PACKAGES_READ_TOKEN
     else process.env.GITHUB_PACKAGES_READ_TOKEN = prev
+  }
+})
+
+test('runSteps: 私有包令牌经 agent-secret run GITHUB_PACKAGES_READ_TOKEN -- <安装命令> 按步注入，PR 测试步骤不调用也不继承', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'argus-pkg-agentsec-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const runDir = join(dir, 'run')
+  const src = join(runDir, 'src')
+  const fakeRealHome = join(dir, 'real-home')
+  mkdirSync(join(runDir, 'home'), { recursive: true })
+  mkdirSync(join(runDir, 'logs'), { recursive: true })
+  mkdirSync(src, { recursive: true })
+  mkdirSync(fakeRealHome, { recursive: true })
+
+  const secretLog = join(dir, 'agent-secret.log')
+  const stepLog = join(dir, 'steps.log')
+  const injectedToken = 'ghp_vaultinjectedonlyforsetup123456'
+  const fakeAgentSecret = join(dir, 'fake-agent-secret')
+  writeFileSync(fakeAgentSecret, `#!/usr/bin/env bash
+set -euo pipefail
+echo "HOME=$HOME ARGS=$*" >> ${JSON.stringify(secretLog)}
+if [[ "$1" != "run" || "$2" != "GITHUB_PACKAGES_READ_TOKEN" || "$3" != "--" ]]; then
+  echo "unexpected agent-secret args: $*" >&2
+  exit 9
+fi
+shift 3
+export GITHUB_PACKAGES_READ_TOKEN=${JSON.stringify(injectedToken)}
+exec "$@"
+`, { mode: 0o755 })
+
+  const saved = {
+    GITHUB_PACKAGES_READ_TOKEN: process.env.GITHUB_PACKAGES_READ_TOKEN,
+    PANOPTES_AGENT_SECRET_BIN: process.env.PANOPTES_AGENT_SECRET_BIN,
+    ARGUS_SANDBOX: process.env.ARGUS_SANDBOX,
+    ARGUS_ALLOW_UNSANDBOXED: process.env.ARGUS_ALLOW_UNSANDBOXED,
+    ARGUS_STEP_CACHE: process.env.ARGUS_STEP_CACHE,
+    HOME: process.env.HOME,
+  }
+  try {
+    delete process.env.GITHUB_PACKAGES_READ_TOKEN
+    process.env.PANOPTES_AGENT_SECRET_BIN = fakeAgentSecret
+    process.env.ARGUS_SANDBOX = 'none'
+    process.env.ARGUS_ALLOW_UNSANDBOXED = '1'
+    process.env.ARGUS_STEP_CACHE = '0'
+    process.env.HOME = fakeRealHome
+
+    const profile = {
+      steps: [
+        {
+          id: 'install',
+          nameZh: '安装依赖',
+          kind: 'setup',
+          npmPackagesTokenEnv: 'GITHUB_PACKAGES_READ_TOKEN',
+          cmd: ['bash', '-c', `echo "install HOME=$HOME TOK=\${GITHUB_PACKAGES_READ_TOKEN:-unset} RC=\${NPM_CONFIG_USERCONFIG:-unset}" >> ${JSON.stringify(stepLog)}`],
+        },
+        {
+          id: 'unit',
+          nameZh: '单测',
+          kind: 'product',
+          cmd: ['bash', '-c', `echo "unit HOME=$HOME TOK=\${GITHUB_PACKAGES_READ_TOKEN:-unset} RC=\${NPM_CONFIG_USERCONFIG:-unset}" >> ${JSON.stringify(stepLog)}`],
+        },
+      ],
+    }
+
+    const res = await runSteps(profile, src, runDir)
+    assert.equal(res.length, 2)
+    assert.equal(res[0].ok, true, res[0].tail)
+    assert.equal(res[1].ok, true, res[1].tail)
+
+    const secLines = readFileSync(secretLog, 'utf8').trim().split('\n')
+    assert.equal(secLines.length, 1, 'agent-secret must run ONLY once for the setup step')
+    assert.match(secLines[0], new RegExp(`^HOME=${fakeRealHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} ARGS=run GITHUB_PACKAGES_READ_TOKEN -- env HOME=${join(runDir, 'home').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} `))
+
+    const stepLines = readFileSync(stepLog, 'utf8').trim().split('\n')
+    assert.equal(stepLines.length, 2)
+    assert.equal(stepLines[0], `install HOME=${join(runDir, 'home')} TOK=${injectedToken} RC=${join(runDir, 'packages.npmrc')}`)
+    assert.equal(stepLines[1], `unit HOME=${join(runDir, 'home')} TOK=unset RC=unset`)
+
+    const npmrc = readFileSync(join(runDir, 'packages.npmrc'), 'utf8')
+    assert.equal(npmrc, '//npm.pkg.github.com/:_authToken=${GITHUB_PACKAGES_READ_TOKEN}\n')
+    assert.ok(!npmrc.includes(injectedToken))
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+})
+
+test('sandboxed (Linux bwrap): 只挂载单个 PANOPTES_MISE_BIN 文件，不挂载整个父目录', (t) => {
+  if (process.platform !== 'linux') return
+  const dir = mkdtempSync(join(tmpdir(), 'argus-bwrap-mise-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const localBin = join(dir, 'local-bin')
+  mkdirSync(localBin, { recursive: true })
+  const miseBin = join(localBin, 'mise')
+  writeFileSync(miseBin, '#!/bin/sh\n', { mode: 0o755 })
+  const runDir = join(dir, 'run')
+  mkdirSync(join(runDir, 'src'), { recursive: true })
+
+  const savedMise = process.env.PANOPTES_MISE_BIN
+  const savedSb = process.env.ARGUS_SANDBOX
+  try {
+    process.env.PANOPTES_MISE_BIN = miseBin
+    delete process.env.ARGUS_SANDBOX
+    const argv = sandboxed(['mise', '--version'], runDir, {})
+    const roTargets = []
+    for (let i = 0; i < argv.length - 2; i++) {
+      if (argv[i] === '--ro-bind') roTargets.push(argv[i + 1])
+    }
+    if (roTargets.length > 0) {
+      assert.ok(roTargets.includes(miseBin), `expected single-file ro-bind for ${miseBin}`)
+      assert.ok(!roTargets.includes(localBin), `must NOT ro-bind entire parent dir ${localBin}`)
+    }
+  } finally {
+    if (savedMise === undefined) delete process.env.PANOPTES_MISE_BIN
+    else process.env.PANOPTES_MISE_BIN = savedMise
+    if (savedSb === undefined) delete process.env.ARGUS_SANDBOX
+    else process.env.ARGUS_SANDBOX = savedSb
   }
 })
 

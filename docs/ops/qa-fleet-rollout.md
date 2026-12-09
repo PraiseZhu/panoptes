@@ -1,6 +1,6 @@
 # QA fleet rollout
 
-> **2026-12-09 迁移说明**：旧测试盒与 Pi 线已退役，panoptes 的合并后测试与夜间测试已迁至 **CindyCloud**（`cindy-cloud`，`ubuntu`，只测 `xindong/cindy-mivo-plugin`），自动部署改为独立脚本 `scripts/auto-deploy.py`（`/etc/cron.d/panoptes-autodeploy`）。
+> **2026-12-09 迁移说明**：旧测试盒与 Pi 线已退役停止，未迁移到 CindyCloud。panoptes 的合并后测试与夜间测试已迁至 **CindyCloud**（`cindy-cloud`，`ubuntu`，只测 `xindong/cindy-mivo-plugin`），自动部署改为独立脚本 `scripts/auto-deploy.py`（`/etc/cron.d/panoptes-autodeploy`）。模型网关与密钥经 `agent-secret run` 注入 `LITELLM_CINDY_BASE_URL` 与 `LITELLM_MIVO_CHANGELOG_API_KEY`（**与合并致谢共用 key**，测试保持严格单并发串行并保留每日模型调用配额机制）；`@xindong` 私有包令牌 `GITHUB_PACKAGES_READ_TOKEN` 仅在安装依赖（`setup`）步骤由 `agent-secret run GITHUB_PACKAGES_READ_TOKEN -- <安装依赖命令>` 注入，不注入外层与 PR 测试步骤，不落地明文。
 
 Deployment on CindyCloud is performed by `scripts/auto-deploy.py` (every 10 minutes via `scripts/autodeploy.cron`) after CI passes. This doc also preserves the fleet preflight/rollback operator contract (`qa-fleet-preflight.mjs`). `qa-fleet-preflight.mjs` is a read only gate: it requires full source/runtime SHAs, all lane entries, cron inventory, host permissions and the `git`, Node 24, Python and bubblewrap dependencies. The host inventory is supplied by the operator and is never inferred from a passing CI job.
 

@@ -17,7 +17,7 @@ Tests `xindong/cindy-mivo-plugin`. It never writes to GitHub unless issue creati
 | `$QA_HOME/reports/YYYY-MM-DD.json` | nightly report |
 | `$QA_HOME/cache/ms-playwright` | Playwright browsers (`PLAYWRIGHT_BROWSERS_PATH`) |
 | `$QA_HOME/.venv` | Python venv for ming-qa (`pytest` for its own tests; runtime is stdlib only) |
-| `agent-secret run` (env) | `GITHUB_PRAISE_QA_APP_ID`, `GITHUB_PRAISE_QA_APP_KEY`, `LITELLM_CINDY_BASE_URL`, `QA_LLM_API_KEY` (injected in memory, never written to disk) |
+| `agent-secret run` (env) | `GITHUB_PRAISE_QA_APP_ID`, `GITHUB_PRAISE_QA_APP_KEY`, `LITELLM_CINDY_BASE_URL`, `LITELLM_MIVO_CHANGELOG_API_KEY`（与合并致谢共用 key，经模板映射到 `QA_LLM_API_KEY`，串行并保留每日配额）；`GITHUB_PACKAGES_READ_TOKEN` 仅在 `setup` 安装步骤按步注入（不注入外层与测试步骤，不落盘） |
 
 Runtime: host Node 24 for Argus, `mise` + Node 26.3.0 for `xindong/cindy-mivo-plugin`, bubblewrap (`bwrap`), Playwright Chromium, Python 3.
 
@@ -34,7 +34,7 @@ Runtime: host Node 24 for Argus, `mise` + Node 26.3.0 for `xindong/cindy-mivo-pl
   during that day (`updated_at` inside the day; if it was updated again later, the issue timeline
   is checked for an event inside the day).
 * `--out PATH` writes the report to PATH instead of `reports/YYYY-MM-DD.json` (a daily-report filename
-  in `reports/` is refused). On-merge trigger: `run-nightly.sh --pr N --out /workspace/mivo-qa/reports/merged/PR-N.json --wait-lock`.
+  in `reports/` is refused). On-merge trigger: `run-nightly.sh --pr N --out $QA_HOME/reports/merged/PR-N.json --wait-lock`.
 * Reuse: for a merged PR, if `reports/merged/PR-N.json` exists with `tested_sha` equal to the PR's merge commit
   (and a completed verdict), the nightly run does not re-test it; the PR entry is copied into the daily report with
   `reused: true` / `reused_from`, and `summary.reused_from_on_merge` lists them. `--no-reuse` forces re-testing.

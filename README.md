@@ -85,7 +85,12 @@ git clone --recurse-submodules https://github.com/PraiseZhu/panoptes.git ~/panop
 | `PANOPTES_ODD_MIN_MEM_MB` / `PANOPTES_ODD_MIN_SWAP_MB` | `2560` / `512` | 单数小时补漏快速跳过阈值 |
 | `PANOPTES_QA_SLOTS` / `PANOPTES_ONMERGE_CONCURRENT` / `ARGUS_MAX_PARALLEL` | `1` / `0` / `1` | 一次只跑一个测试、单分片串行 |
 
-**密钥注入（绝不落明文文件）**：CindyCloud 上不创建 `secrets.env`，也不向 `.npmrc` 写明文令牌；所有定时任务均通过 `agent-secret run`（经 `m4-pro` 只读通道）将 `GITHUB_PRAISE_QA_APP_ID`、`GITHUB_PRAISE_QA_APP_KEY`（安装 `178486896` 覆盖 `xindong/*`，`164262283` 覆盖 `PraiseZhu/*`）、`LITELLM_CINDY_BASE_URL`、模型 key（`QA_LLM_API_KEY`）以及可选的私有包只读令牌（`GITHUB_PACKAGES_READ_TOKEN`，仅注入 `setup` 安装步骤，不进入任何测试步骤）直接注入进程环境变量。本地调试如需文件形式，可参考 [`secrets.env.example`](secrets.env.example)。
+**密钥注入（绝不落明文文件）**：CindyCloud 上不创建 `secrets.env`，也不向 `.npmrc` 写明文令牌；定时任务均通过 `agent-secret run`（经 `m4-pro` 只读通道）将以下密钥直接注入进程环境变量：
+- **GitHub App（Praise QA）**：`GITHUB_PRAISE_QA_APP_ID`、`GITHUB_PRAISE_QA_APP_KEY`（安装 `178486896` 覆盖 `xindong/*`，`164262283` 覆盖 `PraiseZhu/*`）。
+- **模型网关与密钥**：地址用 `LITELLM_CINDY_BASE_URL`，密钥名用 `LITELLM_MIVO_CHANGELOG_API_KEY`（**与合并致谢共用 key**；cron 模板映射为通用环境变量 `QA_LLM_API_KEY` 供代码读取，代码层只认环境变量名）。因两边共用限额，测试严格保持单并发串行（一次只跑一个测试、不拉高并发），并保留现有每日模型调用配额机制（`--quota-pool production`）。
+- **`@xindong` 私有包令牌**：`GITHUB_PACKAGES_READ_TOKEN`，**不注入外层定时任务或 PR 测试步骤**，仅在 `install`（`kind: "setup"`）步骤由 `argus` 调用 `agent-secret run GITHUB_PACKAGES_READ_TOKEN -- <安装依赖命令>` 注入；临时 `packages.npmrc` 只写环境变量占位符 `//npm.pkg.github.com/:_authToken=${GITHUB_PACKAGES_READ_TOKEN}`，不落地明文。
+
+本地调试如需文件形式，可参考 [`secrets.env.example`](secrets.env.example)。
 
 Environment overrides for `run-nightly.sh`:
 

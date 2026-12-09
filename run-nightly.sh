@@ -92,6 +92,9 @@ if [[ "${PANOPTES_MACHINE:-}" == "cindy-cloud" ]]; then
   export PANOPTES_ODD_MIN_SWAP_MB="${PANOPTES_ODD_MIN_SWAP_MB:-512}"
   export PANOPTES_ONMERGE_CONCURRENT="${PANOPTES_ONMERGE_CONCURRENT:-0}"
   export ARGUS_VERIFY_MODEL="${ARGUS_VERIFY_MODEL:-xiaomi/mimo-v2.6-pro}"
+  if [[ -z "${PANOPTES_AGENT_SECRET_BIN:-}" && -x /usr/local/bin/agent-secret ]]; then
+    export PANOPTES_AGENT_SECRET_BIN="/usr/local/bin/agent-secret"
+  fi
 fi
 
 # Launch / exit lines in control.log (before any lock, on every exit path) so an interrupted or queued run is visible.

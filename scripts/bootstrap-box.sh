@@ -43,8 +43,7 @@ export MISE_DATA_DIR="${MISE_DATA_DIR:-$PANOPTES_TOOLS/mise/data}"
 MISE_NODE_VERSION="${PANOPTES_MISE_NODE_VERSION:-26.3.0}"
 TARGET_REPO="${PANOPTES_TARGET_REPO:-xindong/cindy-mivo-plugin}"
 AGENT_SECRET_BIN="${PANOPTES_AGENT_SECRET_BIN:-/usr/local/bin/agent-secret}"
-LLM_API_KEY_SECRET="${PANOPTES_LLM_API_KEY_SECRET:-QA_LLM_API_KEY}"
-PACKAGES_TOKEN_SECRET="${PANOPTES_PACKAGES_TOKEN_SECRET:-}"
+LLM_API_KEY_SECRET="${PANOPTES_LLM_API_KEY_SECRET:-LITELLM_MIVO_CHANGELOG_API_KEY}"
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$QA_HOME/cache/ms-playwright}"
 VENV="${ARGUS_VENV:-$QA_HOME/.venv}"
 WRAPPER_SRC="$PANOPTES_DIR/scripts/chromium-linux.sh"
@@ -64,25 +63,25 @@ WANT_AUTODEPLOY_TIMER="${PANOPTES_AUTODEPLOY_TIMER:-$WANT_TIMER}"
 CANONICAL_DIR="${PANOPTES_CANONICAL_DIR:-$PANOPTES_HOME/panoptes}"
 is_canonical() { [[ "$(readlink -f "$PANOPTES_DIR")" == "$(readlink -f "$CANONICAL_DIR")" ]]; }
 secret_names_for_cron() {
-  local names="GITHUB_PRAISE_QA_APP_ID GITHUB_PRAISE_QA_APP_KEY LITELLM_CINDY_BASE_URL $LLM_API_KEY_SECRET"
-  [[ -n "$PACKAGES_TOKEN_SECRET" ]] && names="$names $PACKAGES_TOKEN_SECRET"
-  printf '%s' "$names"
+  # Note: GITHUB_PACKAGES_READ_TOKEN is intentionally NOT injected into the outer cron/argus process;
+  # argus/src/runner.mjs invokes `agent-secret run GITHUB_PACKAGES_READ_TOKEN -- ...` ONLY for the setup install step.
+  printf '%s' "GITHUB_PRAISE_QA_APP_ID GITHUB_PRAISE_QA_APP_KEY LITELLM_CINDY_BASE_URL $LLM_API_KEY_SECRET"
 }
 render_cron_template() {
   local src="$1"
-  local secret_names mise_bin_dir pkg_var
+  local secret_names mise_bin_dir
   secret_names="$(secret_names_for_cron)"
   mise_bin_dir="$(dirname "$MISE_BIN")"
-  pkg_var="${PACKAGES_TOKEN_SECRET:-GITHUB_PACKAGES_READ_TOKEN}"
   sed \
     -e "s#@USER@#$PANOPTES_USER#g" \
+    -e "s#@PANOPTES_HOME@#$PANOPTES_HOME#g" \
+    -e "s#@PANOPTES_TOOLS@#$PANOPTES_TOOLS#g" \
     -e "s#@QA_HOME@#$QA_HOME#g" \
     -e "s#@PANOPTES_DIR@#$PANOPTES_DIR#g" \
     -e "s#@TARGET_REPO@#$TARGET_REPO#g" \
     -e "s#@AGENT_SECRET_BIN@#$AGENT_SECRET_BIN#g" \
     -e "s#@SECRET_NAMES@#$secret_names#g" \
     -e "s#@LLM_API_KEY_SECRET@#$LLM_API_KEY_SECRET#g" \
-    -e "s#@PACKAGES_TOKEN_SECRET@#$pkg_var#g" \
     -e "s#@MISE_DATA_DIR@#$MISE_DATA_DIR#g" \
     -e "s#@MISE_BIN@#$MISE_BIN#g" \
     -e "s#@MISE_BIN_DIR@#$mise_bin_dir#g" \
@@ -143,6 +142,7 @@ apt_get() {
 install_cron_file() {
   local label="$1" src="$2" dst="$3"
   is_canonical || { log "not the canonical checkout ($PANOPTES_DIR != $CANONICAL_DIR): skipping $dst"; return 0; }
+  mkdir -p "$QA_HOME/argus-root/logs"
   log "$label → $dst"
   render_cron_template "$src" | ${SUDO:-} tee "$dst.tmp" >/dev/null \
     && ${SUDO:-} chmod 644 "$dst.tmp" \
@@ -272,6 +272,8 @@ check_all() {
   fi
   "$VENV/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null \
     || { echo "missing: venv — $VENV"; bad=1; }
+  [[ -d "$QA_HOME/argus-root/logs" ]] \
+    || { echo "missing: qa-logs — $QA_HOME/argus-root/logs absent (required for cron log redirection)"; bad=1; }
   if (( shared )); then
     if [[ "$WANT_TIMER" != 0 ]]; then
       { [[ -f "$CRON_SRC" ]] && cmp -s <(render_cron) "$CRON_FILE"; } || { echo "missing: catch-up-timer — $CRON_FILE absent or differs from scripts/catch-up.cron"; bad=1; }
@@ -295,7 +297,7 @@ if [[ -n "$CHECK_ONLY" ]]; then
 fi
 
 # One bootstrap at a time (two runs noticing the same gap would otherwise race apt / npm)
-mkdir -p "$PANOPTES_TOOLS" "$QA_HOME/cache"
+mkdir -p "$PANOPTES_TOOLS" "$QA_HOME/cache" "$QA_HOME/argus-root/logs"
 exec 7>"$PANOPTES_TOOLS/.bootstrap.lock"
 flock -w 1800 7 || { log "another bootstrap is still running after 30 min"; exit 2; }
 

@@ -144,6 +144,19 @@ def auto_deploy(
     get_runs = ci_runs_fn or (lambda sha, tok: fetch_ci_runs(target_repo, sha, tok))
     try:
         runs = get_runs(target, tok_info["token"])
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            try:
+                ghtoken.invalidate(target_repo)
+            except Exception:
+                pass
+            try:
+                tok_info = get_tok()
+                runs = get_runs(target, tok_info["token"])
+            except Exception as e2:
+                return finish({"action": "error", "reason": f"ci_query_failed:{e2.__class__.__name__}", "old_sha": head, "new_sha": target})
+        else:
+            return finish({"action": "error", "reason": f"ci_query_failed:HTTPError_{e.code}", "old_sha": head, "new_sha": target})
     except Exception as e:
         return finish({"action": "error", "reason": f"ci_query_failed:{e.__class__.__name__}", "old_sha": head, "new_sha": target})
 
@@ -174,7 +187,7 @@ def auto_deploy(
     if rc != 0:
         return finish({"action": "error", "reason": f"ff_only_failed:{err[:120]}", "old_sha": head, "new_sha": target})
 
-    pub = publish_fn or (lambda sha: deploy_status.publish(sha, token_info=lambda: tok_info))
+    pub = publish_fn or (lambda sha: _publish_status(target_repo, sha, tok_info))
     status_ok, status_why = pub(target)
     res = {
         "action": "deployed",
@@ -185,6 +198,29 @@ def auto_deploy(
         "reason": f"{head[:7]}->{target[:7]} status={'ok' if status_ok else status_why}",
     }
     return finish(res)
+
+
+def _publish_status(target_repo, sha, tok_info):
+    if target_repo == deploy_status.REPO:
+        return deploy_status.publish(sha, token_info=lambda: tok_info)
+    if not isinstance(sha, str) or not deploy_status.SHA_RE.match(sha):
+        return False, "bad_sha"
+    perms = tok_info.get("permissions") or {}
+    if perms and perms.get("statuses") != "write":
+        return False, "no_statuses_permission"
+    payload = {"state": "success", "context": deploy_status.CONTEXT, "description": deploy_status.describe()}
+    try:
+        code = deploy_status._post(f"{ghtoken._api()}/repos/{target_repo}/statuses/{sha}", tok_info["token"], payload)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            try:
+                ghtoken.invalidate(target_repo)
+            except Exception:
+                pass
+        return False, f"http_{e.code}"
+    except (urllib.error.URLError, OSError):
+        return False, "network_error"
+    return (True, None) if code == 201 else (False, f"http_{code}")
 
 
 def main(argv=None):

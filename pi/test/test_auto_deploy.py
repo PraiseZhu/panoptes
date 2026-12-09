@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -108,7 +109,8 @@ class TestAutoDeploy(unittest.TestCase):
         self.assertIn("cindy-cloud", payload["description"])
         log_file = os.path.join(self.qa, "argus-root", "logs", "auto-deploy.log")
         self.assertTrue(os.path.exists(log_file))
-        self.assertNotIn(FAKE_TOK, open(log_file, encoding="utf-8").read())
+        with open(log_file, encoding="utf-8") as log_fh:
+            self.assertNotIn(FAKE_TOK, log_fh.read())
 
     def test_skips_when_ci_not_green(self):
         self.push_v2()
@@ -163,6 +165,34 @@ class TestAutoDeploy(unittest.TestCase):
         res = AD.auto_deploy(panoptes_dir=self.work, qa_home=self.qa, token_info_fn=self.tok_info)
         self.assertEqual(res["action"], "skip")
         self.assertTrue(res["reason"].startswith("not_on_main:"))
+
+    def test_retries_once_and_invalidates_token_on_401(self):
+        sha2 = self.push_v2()
+        invalidated = []
+        calls = {"tok": 0, "runs": 0}
+
+        def get_tok():
+            calls["tok"] += 1
+            return {"token": f"{FAKE_TOK}_{calls['tok']}", "permissions": {"statuses": "write"}}
+
+        def get_runs(sha, tok):
+            calls["runs"] += 1
+            if calls["runs"] == 1:
+                raise urllib.error.HTTPError("https://api.github.com/...", 401, "Unauthorized", {}, None)
+            return [{"name": "CI", "status": "completed", "conclusion": "success"}]
+
+        with mock.patch.object(AD.ghtoken, "invalidate", lambda repo: invalidated.append(repo)):
+            res = AD.auto_deploy(
+                panoptes_dir=self.work,
+                qa_home=self.qa,
+                token_info_fn=get_tok,
+                ci_runs_fn=get_runs,
+                publish_fn=lambda sha: (True, None),
+            )
+        self.assertEqual(res["action"], "deployed")
+        self.assertEqual(res["new_sha"], sha2)
+        self.assertEqual(invalidated, ["PraiseZhu/panoptes"])
+        self.assertEqual(calls, {"tok": 2, "runs": 2})
 
 
 if __name__ == "__main__":

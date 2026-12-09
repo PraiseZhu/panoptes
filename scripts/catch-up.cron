@@ -1,8 +1,13 @@
 # panoptes catch-up (CindyCloud) — installed by scripts/bootstrap-box.sh into /etc/cron.d/panoptes-catch-up.
 # Pure script, no model calls when nothing is missing: every Beijing hour at :07, checks PRs merged yesterday + today
-# (Asia/Shanghai) on @TARGET_REPO@ only, tests missing merged PRs one at a time through nightly.lock (PANOPTES_QA_SLOTS=1,
-# PANOPTES_ONMERGE_CONCURRENT=0). Secrets are injected in-memory via `agent-secret run` (never written to disk).
+# (Asia/Shanghai) on @TARGET_REPO@ only, tests missing merged PRs strictly one at a time through nightly.lock
+# (PANOPTES_QA_SLOTS=1, PANOPTES_ONMERGE_CONCURRENT=0). Secrets are injected in-memory via `agent-secret run`
+# (never written to disk).
+# LLM API key (`@LLM_API_KEY_SECRET@`, default LITELLM_MIVO_CHANGELOG_API_KEY) is shared with merge-thanks:
+# keep strictly serial (1 test at a time) and preserve the daily model-call quota pool.
+# Private npm packages token (`GITHUB_PACKAGES_READ_TOKEN`) is NOT injected here; argus invokes
+# `agent-secret run GITHUB_PACKAGES_READ_TOKEN -- <install cmd>` ONLY for the setup install step (never PR test steps).
 # CindyCloud (2 vCPU / 7.5G RAM / 2G Swap) memory gate: normal 2560 MiB / floor 2048 MiB / swap 512 MiB, 1 shard.
 SHELL=/bin/bash
 PATH=@MISE_BIN_DIR@:/usr/local/bin:/usr/bin:/bin
-7 * * * * @USER@ QA_HOME=@QA_HOME@ MISE_DATA_DIR=@MISE_DATA_DIR@ PANOPTES_MISE_BIN=@MISE_BIN@ PANOPTES_MACHINE=cindy-cloud PANOPTES_QA_SLOTS=1 PANOPTES_ONMERGE_CONCURRENT=0 ARGUS_MAX_PARALLEL=1 ARGUS_UNIT_SHARDS=1 ARGUS_LLM_MODEL=deepseek/deepseek-flash:discount @AGENT_SECRET_BIN@ run @SECRET_NAMES@ -- bash -c 'export QA_LLM_API_KEY="${@LLM_API_KEY_SECRET@:-${QA_LLM_API_KEY:-}}" GITHUB_PACKAGES_READ_TOKEN="${@PACKAGES_TOKEN_SECRET@:-${GITHUB_PACKAGES_READ_TOKEN:-}}"; exec "$@"' _ @PANOPTES_DIR@/run-nightly.sh --catch-up --repo @TARGET_REPO@ --trigger catch-up --wait-lock 14400 >>@QA_HOME@/argus-root/logs/catch-up-cron.log 2>&1
+7 * * * * @USER@ PANOPTES_USER=@USER@ PANOPTES_HOME=@PANOPTES_HOME@ PANOPTES_TOOLS=@PANOPTES_TOOLS@ QA_HOME=@QA_HOME@ PANOPTES_TARGET_REPO=@TARGET_REPO@ PANOPTES_AGENT_SECRET_BIN=@AGENT_SECRET_BIN@ PANOPTES_LLM_API_KEY_SECRET=@LLM_API_KEY_SECRET@ MISE_DATA_DIR=@MISE_DATA_DIR@ PANOPTES_MISE_BIN=@MISE_BIN@ PANOPTES_MACHINE=cindy-cloud PANOPTES_QA_SLOTS=1 PANOPTES_ONMERGE_CONCURRENT=0 ARGUS_MAX_PARALLEL=1 ARGUS_UNIT_SHARDS=1 ARGUS_LLM_MODEL=deepseek/deepseek-flash:discount @AGENT_SECRET_BIN@ run @SECRET_NAMES@ -- bash -c 'export QA_LLM_API_KEY="${@LLM_API_KEY_SECRET@:-${QA_LLM_API_KEY:-}}"; exec "$@"' _ @PANOPTES_DIR@/run-nightly.sh --catch-up --repo @TARGET_REPO@ --trigger catch-up --wait-lock 14400 >>@QA_HOME@/argus-root/logs/catch-up-cron.log 2>&1

@@ -302,13 +302,20 @@ export async function sandboxSelfCheck(runDir, profile = {}, { env = process.env
   throw new Error(msg)
 }
 
-function sandboxed(argv, runDir, profile, stepRo = []) {
+export function sandboxed(argv, runDir, profile, stepRo = []) {
   const mode = sandboxMode(profile)
   if (mode === 'disabled-by-profile' || mode === 'env-only') return argv
   if (mode === 'missing') throw new Error(process.platform === 'darwin' ? '本机没有 sandbox-exec，拒绝在无隔离的情况下跑测试' : '本机没有 bubblewrap（bwrap），拒绝在无隔离的情况下跑测试；装 bubblewrap 或显式设置 ARGUS_ALLOW_UNSANDBOXED=1')
   if (mode === 'bwrap') {
-    const miseBinDir = process.env.PANOPTES_MISE_BIN ? dirname(process.env.PANOPTES_MISE_BIN) : null
-    const extraRo = [process.env.PLAYWRIGHT_BROWSERS_PATH, process.env.MISE_DATA_DIR, miseBinDir, join(CODE_DIR, 'node_modules'), ...(profile.sandboxReadOnly ?? []), ...stepRo]
+    const miseRo = []
+    if (process.env.PANOPTES_MISE_BIN && existsSync(process.env.PANOPTES_MISE_BIN)) {
+      miseRo.push(process.env.PANOPTES_MISE_BIN)
+      try {
+        const real = realpathSync(process.env.PANOPTES_MISE_BIN)
+        if (real !== process.env.PANOPTES_MISE_BIN) miseRo.push(real)
+      } catch {}
+    }
+    const extraRo = [process.env.PLAYWRIGHT_BROWSERS_PATH, process.env.MISE_DATA_DIR, ...miseRo, join(CODE_DIR, 'node_modules'), ...(profile.sandboxReadOnly ?? []), ...stepRo]
     // ARGUS_SANDBOX_EXTRA_RW：冒号分隔的额外读写目录（测试夹具用；生产不设）
     const extraRw = (process.env.ARGUS_SANDBOX_EXTRA_RW ?? '').split(':').filter(Boolean)
     return [BWRAP, ...bwrapArgs(runDir, { extraRo, extraRw, chdir: join(runDir, 'src') }), '--', ...argv]
@@ -435,17 +442,32 @@ export function passEnvFor(step, env = process.env) {
   return out
 }
 
-// 私有包只读凭证接口（仅限 kind === 'setup' 步骤，不注入任何测试步骤，也不把明文令牌写入磁盘）：
-// 在 runDir 下写只含环境变量占位符的 packages.npmrc，再把 NODE_AUTH_TOKEN 仅注入这一步的环境。
-export function setupPackagesAuth(step, runDir, env = process.env) {
-  if (!step || step.kind !== 'setup' || !step.npmPackagesTokenEnv) return {}
+// 私有包只读凭证接口（仅限 kind === 'setup' 步骤，不注入外层与任何 PR 测试步骤，也不把明文令牌写入磁盘）：
+// 1. runDir 下写只含环境变量占位符的 packages.npmrc（//npm.pkg.github.com/:_authToken=${GITHUB_PACKAGES_READ_TOKEN}）；
+// 2. 环境已有令牌时仅注入这一步的环境；否则若配置了 PANOPTES_AGENT_SECRET_BIN / ARGUS_AGENT_SECRET_BIN，
+//    仅对这一步包一层 `agent-secret run <key> -- env HOME=<runDir/home> <cmd>`（agent-secret 在沙箱外以真实 HOME 读密码箱，
+//    子进程立即恢复沙箱 HOME，令牌只在安装依赖这一步内存生效）。
+export function setupPackagesAuth(step, runDir, { env = process.env, stepHome = join(runDir, 'home') } = {}) {
+  const noop = { env: {}, wrapArgv: (argv) => argv }
+  if (!step || step.kind !== 'setup' || !step.npmPackagesTokenEnv) return noop
   const key = step.npmPackagesTokenEnv
-  if (!/^[A-Z0-9_]+$/.test(key)) return {}
+  if (!/^[A-Z0-9_]+$/.test(key)) return noop
   const token = env[key]
-  if (typeof token !== 'string' || !token) return {}
   const npmrc = join(runDir, 'packages.npmrc')
-  writeFileSync(npmrc, '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n', { mode: 0o600 })
-  return { NPM_CONFIG_USERCONFIG: npmrc, NODE_AUTH_TOKEN: token }
+  const npmrcLine = `//npm.pkg.github.com/:_authToken=\${${key}}\n`
+  if (typeof token === 'string' && token) {
+    writeFileSync(npmrc, npmrcLine, { mode: 0o600 })
+    return { env: { NPM_CONFIG_USERCONFIG: npmrc, [key]: token }, wrapArgv: (argv) => argv }
+  }
+  const agentSecretBin = env.PANOPTES_AGENT_SECRET_BIN || env.ARGUS_AGENT_SECRET_BIN || ''
+  if (agentSecretBin && existsSync(agentSecretBin)) {
+    writeFileSync(npmrc, npmrcLine, { mode: 0o600 })
+    return {
+      env: { NPM_CONFIG_USERCONFIG: npmrc, ...(env.HOME ? { HOME: env.HOME } : {}) },
+      wrapArgv: (argv) => [agentSecretBin, 'run', key, '--', 'env', `HOME=${stepHome}`, ...argv],
+    }
+  }
+  return noop
 }
 
 // step.binary：步骤需要的宿主程序（例如 gitleaks）。按 env 变量 → 候选路径 → PATH 查找；找到就以 ${var} 代入命令，
@@ -555,8 +577,9 @@ export async function runSteps(profile, src, runDir, { stepIds = null, execution
       mkdirSync(dirname(covDir), { recursive: true }); mkdirSync(v8Dir, { recursive: true })
       if (step.coverage.kind !== 'v8') cmd.push(...vitestCoverageArgs(covDir))
     }
-    const argv = sandboxed(cmd, runDir, profile, bin.ro)
-    const stepVars = { ...passEnvFor(step), ...setupPackagesAuth(step, runDir), ...Object.fromEntries(Object.entries(step.env ?? {}).map(([k, v]) => [k, subst(v, runDir, vars)])), ...(v8Dir ? { NODE_V8_COVERAGE: v8Dir } : {}) }
+    const pkgAuth = setupPackagesAuth(step, runDir, { stepHome: env.HOME })
+    const argv = pkgAuth.wrapArgv(sandboxed(cmd, runDir, profile, bin.ro))
+    const stepVars = { ...passEnvFor(step), ...pkgAuth.env, ...Object.fromEntries(Object.entries(step.env ?? {}).map(([k, v]) => [k, subst(v, runDir, vars)])), ...(v8Dir ? { NODE_V8_COVERAGE: v8Dir } : {}) }
     // step.envUnset：这一步不要继承的公共变量（例如单测要求 MIVO_ASSET_STORE_DIR 未设置）
     const stepEnvBase = { ...env, TMPDIR: stepTmpDir(env.TMPDIR ?? tmpdir(), step.id) }
     const stepTmp = stepEnvBase.TMPDIR
