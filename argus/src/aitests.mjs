@@ -118,7 +118,7 @@ export function toAiTestSteps(tests, profile, { offset = 0 } = {}) {
 }
 
 export const MAX_COMPLETION_TOKENS = 16_000
-// finish_reason=length 重试上限：pi/restore/models.json 里 openai/gpt-6-luna 的 maxTokens（仓库里该模型唯一写明的数字上限）
+// finish_reason=length 重试上限：提高一次 max_completion_tokens 再试
 export const LENGTH_RETRY_MAX_COMPLETION_TOKENS = 64_000
 
 // 模型回包 → JSON。回包缺 choices（网关没给内容）照旧当空对象；但 content 是空串或半截 JSON

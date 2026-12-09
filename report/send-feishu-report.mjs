@@ -7,7 +7,7 @@
 // content-file：post 为 {"zh_cn":{"title":..,"content":[[...]]}}（也接受外层再包一层 {"post":{...}}）；
 //               interactive 为卡片 JSON（{"config":..,"header":..,"elements":[..]} 或 schema 2.0）。
 // 凭证：MIVO_FEISHU_APP_ID（必填）、MIVO_FEISHU_APP_SECRET（必填，绝不输出）；
-//       环境变量优先，否则读 $QA_SECRETS_FILE（默认 /home/box/.config/mivo-qa/secrets.env）。
+//       环境变量优先（CindyCloud 用 agent-secret run 注入），否则读 $QA_SECRETS_FILE（默认 $HOME/.config/mivo-qa/secrets.env）。
 // 护栏：
 //   - --open-id 与 --chat-id 二选一
 //   - --chat-id 必须列在 $QA_HOME/report/allowed-chats.json（字符串数组，或 [{chat_id,name}]；格式见同目录
@@ -17,17 +17,18 @@
 //   - --dedupe-key 时查/写 feishu-sent.json，key 已存在则跳过
 // exit: 0 sent/skipped/listed · 1 Feishu/API error · 2 usage/config error · 3 recipient refused
 import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID, createHash } from 'node:crypto'
 
 const API = 'https://open.feishu.cn/open-apis'
-const ROOT = process.env.QA_HOME || process.env.MIVO_QA_ROOT || '/workspace/mivo-qa'
+const ROOT = process.env.QA_HOME || process.env.MIVO_QA_ROOT || join(homedir(), 'mivo-qa-cindy-mivo')
 const AUTHOR_MAP = process.env.MIVO_QA_AUTHOR_MAP || join(ROOT, 'author-map.json')
 const SENT_LOG = process.env.MIVO_QA_FEISHU_SENT || join(ROOT, 'feishu-sent.json')
 // 名单留在数据目录（不随代码进 git）：脚本放在 panoptes/report/，$QA_HOME/report/send-feishu-report.mjs 是指向它的软链
 const ALLOWED_CHATS = process.env.MIVO_QA_ALLOWED_CHATS || join(ROOT, 'report', 'allowed-chats.json')
-const SECRETS_FILE = process.env.QA_SECRETS_FILE || '/home/box/.config/mivo-qa/secrets.env'
+const SECRETS_FILE = process.env.QA_SECRETS_FILE || join(homedir(), '.config/mivo-qa/secrets.env')
 
 function out(obj, code = 0) { process.stdout.write(JSON.stringify(obj, null, 2) + '\n'); process.exit(code) }
 

@@ -1,52 +1,97 @@
 #!/usr/bin/env bash
-# panoptes — (re)install everything a QA run needs on a fresh box. Idempotent: safe to re-run; only missing
-# pieces are installed. Called automatically by run-nightly.sh when its self-check finds something missing.
+# panoptes — (re)install everything a QA run needs on CindyCloud (Ubuntu, ubuntu user) or another Linux host.
+# Idempotent: safe to re-run; only missing pieces are installed. Called by run-nightly.sh when self-check finds gaps.
 #
 #   scripts/bootstrap-box.sh            check, then install whatever is missing, then check again
-#   scripts/bootstrap-box.sh --check    only check; prints one "missing: <item> — <why>" line per gap; exit 0 = all ok
+#   scripts/bootstrap-box.sh --check    read-only check; prints one "missing: <item> — <why>" line per gap; exit 0 = all ok
 #
-# apt / dpkg lock: another apt-get / dpkg / unattended-upgrade holding the lock (e.g. a package install at boot) is
-# waited for, not treated as a failure: every apt-get call passes -o DPkg::Lock::Timeout and is retried while the
-# lock is held, up to PANOPTES_APT_LOCK_WAIT seconds in total (default 600). Only what is still missing after the
-# final re-check is reported.
+# apt / dpkg lock: another apt-get / dpkg / unattended-upgrade holding the lock is waited for, not treated as a failure:
+# every apt-get call passes -o DPkg::Lock::Timeout and is retried while the lock is held, up to PANOPTES_APT_LOCK_WAIT
+# seconds in total (default 600). Only what is still missing after the final re-check is reported.
 #
-# What lives where (persistent locations under /workspace survive a box replacement; system packages do not):
-#   Node 24 via nvm      $PANOPTES_TOOLS/nvm            (NVM_DIR; default /workspace/_tools/nvm)
-#   argus npm deps       $PANOPTES_DIR/argus/node_modules (npm ci)
-#   Playwright browsers  $QA_HOME/cache/ms-playwright   (PLAYWRIGHT_BROWSERS_PATH)
-#   ming-qa Python venv  $QA_HOME/.venv                 (stdlib only)
-#   system (apt, sudo)   chromium, bubblewrap, jq, git, util-linux (flock), python3-venv, Playwright's chromium deps
-#   chromium launcher    /usr/local/bin/chromium  ←  scripts/chromium-linux.sh (see README "Why a wrapper")
-#   system Node         /opt/node (v24.22.0 from nodejs.org .tar.gz; box has no xz) + /usr/local/bin/{node,npm,npx,corepack}
-#                        symlinks — the box-wide default `node` (mivo engines >=22.6, CI uses lts). Independent of nvm above.
-#   catch-up timer       /etc/cron.d/panoptes-catch-up ← scripts/catch-up.cron (hourly :07, every Beijing hour; odd hours skip at once on low memory) + a running cron daemon
-#                        (the box has no systemd; PANOPTES_CATCHUP_TIMER=0 skips the timer)
+# Defaults (all configurable via env; rooted under $HOME for CindyCloud ubuntu account):
+#   PANOPTES_USER        running user                     (default: $(id -un), e.g. ubuntu on CindyCloud)
+#   PANOPTES_HOME        user home root                   (default: $HOME)
+#   PANOPTES_CANONICAL_DIR canonical panoptes checkout    (default: $PANOPTES_HOME/panoptes)
+#   QA_HOME              QA data root                     (default: $PANOPTES_HOME/mivo-qa-cindy-mivo)
+#   PANOPTES_TOOLS       tools root (nvm / mise data)     (default: $PANOPTES_HOME/.local/share/panoptes/tools)
+#   PANOPTES_MISE_BIN    mise executable path             (default: $PANOPTES_HOME/.local/bin/mise)
+#   MISE_DATA_DIR        mise installs root (Node 26.3.0) (default: $PANOPTES_TOOLS/mise/data)
+#   PANOPTES_MISE_NODE_VERSION target repo Node version   (default: 26.3.0, pinned by xindong/cindy-mivo-plugin mise.toml)
+#   PANOPTES_TARGET_REPO target repo for cron timers      (default: xindong/cindy-mivo-plugin)
+#   PLAYWRIGHT_BROWSERS_PATH Playwright browsers          (default: $QA_HOME/cache/ms-playwright)
+#   ARGUS_VENV           ming-qa Python venv              (default: $QA_HOME/.venv)
+#   PANOPTES_CHROMIUM_WRAPPER chromium launcher           (default: /usr/local/bin/chromium)
+#   PANOPTES_CRON_FILE   catch-up cron file               (default: /etc/cron.d/panoptes-catch-up)
+#   PANOPTES_NIGHTLY_CRON_FILE nightly cron file          (default: /etc/cron.d/panoptes-nightly)
+#   PANOPTES_AUTODEPLOY_CRON_FILE auto-deploy cron file   (default: /etc/cron.d/panoptes-autodeploy)
 #
 # Exit codes: 0 everything present, 2 something is still missing after installing (details on stderr / stdout).
 # Never prints secrets; needs network and passwordless sudo for the system part.
 set -uo pipefail
 
+PANOPTES_USER="${PANOPTES_USER:-$(id -un)}"
+PANOPTES_HOME="${PANOPTES_HOME:-$HOME}"
 PANOPTES_DIR="${PANOPTES_DIR:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)}"
-QA_HOME="${QA_HOME:-/workspace/mivo-qa}"
-PANOPTES_TOOLS="${PANOPTES_TOOLS:-/workspace/_tools}"
+QA_HOME="${QA_HOME:-$PANOPTES_HOME/mivo-qa-cindy-mivo}"
+PANOPTES_TOOLS="${PANOPTES_TOOLS:-$PANOPTES_HOME/.local/share/panoptes/tools}"
 export NVM_DIR="${PANOPTES_NVM_DIR:-$PANOPTES_TOOLS/nvm}"
 NVM_VERSION="v0.40.3"
 NODE_MAJOR=24
+MISE_BIN="${PANOPTES_MISE_BIN:-$PANOPTES_HOME/.local/bin/mise}"
+export MISE_DATA_DIR="${MISE_DATA_DIR:-$PANOPTES_TOOLS/mise/data}"
+MISE_NODE_VERSION="${PANOPTES_MISE_NODE_VERSION:-26.3.0}"
+TARGET_REPO="${PANOPTES_TARGET_REPO:-xindong/cindy-mivo-plugin}"
+AGENT_SECRET_BIN="${PANOPTES_AGENT_SECRET_BIN:-/usr/local/bin/agent-secret}"
+LLM_API_KEY_SECRET="${PANOPTES_LLM_API_KEY_SECRET:-QA_LLM_API_KEY}"
+PACKAGES_TOKEN_SECRET="${PANOPTES_PACKAGES_TOKEN_SECRET:-}"
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$QA_HOME/cache/ms-playwright}"
 VENV="${ARGUS_VENV:-$QA_HOME/.venv}"
 WRAPPER_SRC="$PANOPTES_DIR/scripts/chromium-linux.sh"
 WRAPPER="${PANOPTES_CHROMIUM_WRAPPER:-/usr/local/bin/chromium}"
-APT_PKGS=(chromium bubblewrap jq git util-linux python3 python3-venv ca-certificates curl cron)
+APT_PKGS=(bubblewrap jq git util-linux python3 python3-venv ca-certificates curl cron)
 CRON_SRC="$PANOPTES_DIR/scripts/catch-up.cron"
 CRON_FILE="${PANOPTES_CRON_FILE:-/etc/cron.d/panoptes-catch-up}"
+NIGHTLY_CRON_SRC="$PANOPTES_DIR/scripts/nightly.cron"
+NIGHTLY_CRON_FILE="${PANOPTES_NIGHTLY_CRON_FILE:-/etc/cron.d/panoptes-nightly}"
+AUTODEPLOY_CRON_SRC="$PANOPTES_DIR/scripts/autodeploy.cron"
+AUTODEPLOY_CRON_FILE="${PANOPTES_AUTODEPLOY_CRON_FILE:-/etc/cron.d/panoptes-autodeploy}"
 WANT_TIMER="${PANOPTES_CATCHUP_TIMER:-1}"
-# Shared box-wide files (chromium wrapper, system Node in /opt/node + /usr/local/bin links, the catch-up cron) are only
-# installed / overwritten from the canonical checkout; a run from a git worktree skips them (else it would re-point them).
-CANONICAL_DIR="${PANOPTES_CANONICAL_DIR:-/workspace/panoptes}"
+WANT_NIGHTLY_TIMER="${PANOPTES_NIGHTLY_TIMER:-$WANT_TIMER}"
+WANT_AUTODEPLOY_TIMER="${PANOPTES_AUTODEPLOY_TIMER:-$WANT_TIMER}"
+# Shared host-wide files (chromium wrapper, optional system Node, /etc/cron.d/*) are only installed / overwritten
+# from the canonical checkout; a run from a git worktree skips them (else it would re-point them).
+CANONICAL_DIR="${PANOPTES_CANONICAL_DIR:-$PANOPTES_HOME/panoptes}"
 is_canonical() { [[ "$(readlink -f "$PANOPTES_DIR")" == "$(readlink -f "$CANONICAL_DIR")" ]]; }
-render_cron() {
-  sed -e "s#@USER@#$(id -un)#g" -e "s#@QA_HOME@#$QA_HOME#g" -e "s#@PANOPTES_DIR@#$PANOPTES_DIR#g" "$CRON_SRC"
+secret_names_for_cron() {
+  local names="GITHUB_PRAISE_QA_APP_ID GITHUB_PRAISE_QA_APP_KEY LITELLM_CINDY_BASE_URL $LLM_API_KEY_SECRET"
+  [[ -n "$PACKAGES_TOKEN_SECRET" ]] && names="$names $PACKAGES_TOKEN_SECRET"
+  printf '%s' "$names"
 }
+render_cron_template() {
+  local src="$1"
+  local secret_names mise_bin_dir pkg_var
+  secret_names="$(secret_names_for_cron)"
+  mise_bin_dir="$(dirname "$MISE_BIN")"
+  pkg_var="${PACKAGES_TOKEN_SECRET:-GITHUB_PACKAGES_READ_TOKEN}"
+  sed \
+    -e "s#@USER@#$PANOPTES_USER#g" \
+    -e "s#@QA_HOME@#$QA_HOME#g" \
+    -e "s#@PANOPTES_DIR@#$PANOPTES_DIR#g" \
+    -e "s#@TARGET_REPO@#$TARGET_REPO#g" \
+    -e "s#@AGENT_SECRET_BIN@#$AGENT_SECRET_BIN#g" \
+    -e "s#@SECRET_NAMES@#$secret_names#g" \
+    -e "s#@LLM_API_KEY_SECRET@#$LLM_API_KEY_SECRET#g" \
+    -e "s#@PACKAGES_TOKEN_SECRET@#$pkg_var#g" \
+    -e "s#@MISE_DATA_DIR@#$MISE_DATA_DIR#g" \
+    -e "s#@MISE_BIN@#$MISE_BIN#g" \
+    -e "s#@MISE_BIN_DIR@#$mise_bin_dir#g" \
+    "$src"
+}
+render_cron() { render_cron_template "$CRON_SRC"; }
+render_nightly_cron() { render_cron_template "$NIGHTLY_CRON_SRC"; }
+render_autodeploy_cron() { render_cron_template "$AUTODEPLOY_CRON_SRC"; }
+MANAGE_SYS_NODE="${PANOPTES_MANAGE_SYS_NODE:-0}"
 SYS_NODE_VERSION="${PANOPTES_SYS_NODE_VERSION:-v24.22.0}"
 SYS_NODE_DIR="${PANOPTES_SYS_NODE_DIR:-/opt/node}"
 SYS_NODE_BIN_DIR="${PANOPTES_SYS_NODE_BIN_DIR:-/usr/local/bin}"
@@ -95,16 +140,21 @@ apt_get() {
     return "$rc"
   done
 }
-install_catchup_timer() {
-  is_canonical || { log "not the canonical checkout ($PANOPTES_DIR != $CANONICAL_DIR): skipping $CRON_FILE"; return 0; }
-  log "catch-up timer → $CRON_FILE"
-  render_cron | ${SUDO:-} tee "$CRON_FILE.tmp" >/dev/null && ${SUDO:-} chmod 644 "$CRON_FILE.tmp" && ${SUDO:-} mv "$CRON_FILE.tmp" "$CRON_FILE"
+install_cron_file() {
+  local label="$1" src="$2" dst="$3"
+  is_canonical || { log "not the canonical checkout ($PANOPTES_DIR != $CANONICAL_DIR): skipping $dst"; return 0; }
+  log "$label → $dst"
+  render_cron_template "$src" | ${SUDO:-} tee "$dst.tmp" >/dev/null \
+    && ${SUDO:-} chmod 644 "$dst.tmp" \
+    && ${SUDO:-} mv "$dst.tmp" "$dst"
 }
+install_catchup_timer() { install_cron_file "catch-up timer" "$CRON_SRC" "$CRON_FILE"; }
+install_nightly_timer() { install_cron_file "nightly timer" "$NIGHTLY_CRON_SRC" "$NIGHTLY_CRON_FILE"; }
+install_autodeploy_timer() { install_cron_file "auto-deploy timer" "$AUTODEPLOY_CRON_SRC" "$AUTODEPLOY_CRON_FILE"; }
 [[ -n "${PANOPTES_BOOTSTRAP_LIB:-}" ]] && return 0 2>/dev/null   # sourced by tests: functions only
 unset NPM_CONFIG_PREFIX npm_config_prefix
 
-# System default Node (/opt/node + /usr/local/bin links). Idempotent: re-downloads only when /opt/node is not the wanted
-# version; verifies the tarball against nodejs.org SHASUMS256.txt; swaps the directory in atomically-ish (mv).
+# Optional system Node (/opt/node + /usr/local/bin links), only when PANOPTES_MANAGE_SYS_NODE=1.
 install_system_node() {
   local name="node-$SYS_NODE_VERSION-linux-x64" base="https://nodejs.org/dist/$SYS_NODE_VERSION" tmp t
   if [[ "$("$SYS_NODE_DIR/bin/node" --version 2>/dev/null)" != "$SYS_NODE_VERSION" ]]; then
@@ -123,12 +173,56 @@ install_system_node() {
   [[ "$("$SYS_NODE_BIN_DIR/node" --version 2>/dev/null)" == "$SYS_NODE_VERSION" ]]
 }
 
+# Argus runtime Node (>= 24): accept nvm if installed, or host Node >= 24 already on PATH (CindyCloud ships Node 24).
 load_node() {
-  [[ -s "$NVM_DIR/nvm.sh" ]] || return 1
-  # shellcheck disable=SC1091
-  . "$NVM_DIR/nvm.sh" --no-use >/dev/null 2>&1 || return 1
-  nvm use --silent "$NODE_MAJOR" >/dev/null 2>&1 || return 1
-  node -e "process.exit(Number(process.versions.node.split('.')[0]) >= $NODE_MAJOR ? 0 : 1)" 2>/dev/null
+  if [[ -s "$NVM_DIR/nvm.sh" ]]; then
+    # shellcheck disable=SC1091
+    . "$NVM_DIR/nvm.sh" --no-use >/dev/null 2>&1 || return 1
+    nvm use --silent "$NODE_MAJOR" >/dev/null 2>&1 || return 1
+  fi
+  command -v node >/dev/null 2>&1 \
+    && node -e "process.exit(Number(process.versions.node.split('.')[0]) >= $NODE_MAJOR ? 0 : 1)" 2>/dev/null
+}
+
+find_mise() {
+  if [[ -x "$MISE_BIN" ]]; then printf '%s\n' "$MISE_BIN"; return 0; fi
+  command -v mise 2>/dev/null && return 0
+  return 1
+}
+
+check_mise_node() {
+  local m
+  m="$(find_mise)" || return 1
+  if [[ -x "$MISE_DATA_DIR/installs/node/$MISE_NODE_VERSION/bin/node" ]]; then return 0; fi
+  MISE_DATA_DIR="$MISE_DATA_DIR" "$m" where "node@$MISE_NODE_VERSION" >/dev/null 2>&1
+}
+
+install_gh_cli() {
+  if command -v gh >/dev/null 2>&1; then return 0; fi
+  local keyring="/usr/share/keyrings/githubcli-archive-keyring.gpg"
+  local list="/etc/apt/sources.list.d/github-cli.list"
+  $SUDO mkdir -p -m 755 /usr/share/keyrings || return 1
+  curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | $SUDO tee "$keyring" >/dev/null || return 1
+  $SUDO chmod go+r "$keyring" || return 1
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=$keyring] https://cli.github.com/packages stable main" \
+    | $SUDO tee "$list" >/dev/null || return 1
+  apt_get update -qq >/dev/null && apt_get install -y -qq gh >/dev/null
+}
+
+install_bwrap_apparmor() {
+  local profile="/etc/apparmor.d/bwrap"
+  [[ -d /etc/apparmor.d ]] || return 1
+  cat <<'EOF' | $SUDO tee "$profile" >/dev/null
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+EOF
+  $SUDO apparmor_parser -r "$profile" >/dev/null 2>&1 || return 1
+  bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid true 2>/dev/null
 }
 
 # Each check prints "missing: <item> — <reason>" and returns 1 when something is missing.
@@ -137,24 +231,40 @@ check_all() {
   for p in "${APT_PKGS[@]}"; do
     dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || { echo "missing: apt:$p"; bad=1; }
   done
-  command -v bwrap >/dev/null || { echo "missing: bwrap — bubblewrap not on PATH"; bad=1; }
-  [[ -x /usr/lib/chromium/chromium ]] || { echo "missing: chromium — /usr/lib/chromium/chromium"; bad=1; }
+  if ! command -v bwrap >/dev/null 2>&1; then
+    echo "missing: bwrap — bubblewrap not on PATH"; bad=1
+  elif [[ "${PANOPTES_SKIP_BWRAP_PROBE:-0}" != "1" ]] \
+       && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid true 2>/dev/null; then
+    echo "missing: bwrap-userns — bwrap unprivileged userns blocked (Ubuntu AppArmor needs /etc/apparmor.d/bwrap)"; bad=1
+  fi
+  command -v gh >/dev/null 2>&1 || { echo "missing: gh — GitHub CLI (gh) not on PATH"; bad=1; }
+  if ! find_mise >/dev/null; then
+    echo "missing: mise — mise not installed ($MISE_BIN or PATH; required by target repo mise.toml)"; bad=1
+    echo "missing: node-$MISE_NODE_VERSION — Node $MISE_NODE_VERSION not installed in mise (MISE_DATA_DIR=$MISE_DATA_DIR)"; bad=1
+  elif ! check_mise_node; then
+    echo "missing: node-$MISE_NODE_VERSION — Node $MISE_NODE_VERSION not installed in mise (MISE_DATA_DIR=$MISE_DATA_DIR)"; bad=1
+  fi
   local shared=1; is_canonical || shared=0
-  (( shared )) && { cmp -s "$WRAPPER_SRC" "$WRAPPER" || { echo "missing: chromium-wrapper — $WRAPPER differs from scripts/chromium-linux.sh"; bad=1; }; }
-  local t ok_links=1
-  [[ "$("$SYS_NODE_DIR/bin/node" --version 2>/dev/null)" == "$SYS_NODE_VERSION" ]] || ok_links=0
-  for t in "${SYS_NODE_TOOLS[@]}"; do
-    [[ "$(readlink "$SYS_NODE_BIN_DIR/$t" 2>/dev/null)" == "$SYS_NODE_DIR/bin/$t" && -e "$SYS_NODE_BIN_DIR/$t" ]] || ok_links=0
-  done
-  (( ok_links || ! shared )) || { echo "missing: system-node — $SYS_NODE_DIR not Node $SYS_NODE_VERSION or $SYS_NODE_BIN_DIR/{${SYS_NODE_TOOLS[*]}} links absent"; bad=1; }
-  load_node || { echo "missing: node$NODE_MAJOR — no Node $NODE_MAJOR under $NVM_DIR"; bad=1; }
+  if (( shared )); then
+    cmp -s "$WRAPPER_SRC" "$WRAPPER" || { echo "missing: chromium-wrapper — $WRAPPER differs from scripts/chromium-linux.sh"; bad=1; }
+  fi
+  if [[ "$MANAGE_SYS_NODE" == "1" ]] && (( shared )); then
+    local t ok_links=1
+    [[ "$("$SYS_NODE_DIR/bin/node" --version 2>/dev/null)" == "$SYS_NODE_VERSION" ]] || ok_links=0
+    for t in "${SYS_NODE_TOOLS[@]}"; do
+      [[ "$(readlink "$SYS_NODE_BIN_DIR/$t" 2>/dev/null)" == "$SYS_NODE_DIR/bin/$t" && -e "$SYS_NODE_BIN_DIR/$t" ]] || ok_links=0
+    done
+    (( ok_links )) || { echo "missing: system-node — $SYS_NODE_DIR not Node $SYS_NODE_VERSION or $SYS_NODE_BIN_DIR/{${SYS_NODE_TOOLS[*]}} links absent"; bad=1; }
+  fi
+  load_node || { echo "missing: node$NODE_MAJOR — no Node >= $NODE_MAJOR on PATH or under $NVM_DIR"; bad=1; }
   if [[ ! -f "$PANOPTES_DIR/argus/node_modules/.package-lock.json" ]] \
      || [[ "$PANOPTES_DIR/argus/package-lock.json" -nt "$PANOPTES_DIR/argus/node_modules/.package-lock.json" ]]; then
     echo "missing: argus-npm — argus/node_modules absent or older than package-lock.json"; bad=1
   fi
-  compgen -G "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-*/INSTALLATION_COMPLETE" >/dev/null \
-    && compgen -G "$PLAYWRIGHT_BROWSERS_PATH/chromium-*/INSTALLATION_COMPLETE" >/dev/null \
-    || { echo "missing: playwright-browsers — none in $PLAYWRIGHT_BROWSERS_PATH"; bad=1; }
+  if ! (compgen -G "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-*/INSTALLATION_COMPLETE" >/dev/null \
+        && compgen -G "$PLAYWRIGHT_BROWSERS_PATH/chromium-*/INSTALLATION_COMPLETE" >/dev/null); then
+    echo "missing: chromium — Playwright chromium browsers absent in $PLAYWRIGHT_BROWSERS_PATH"; bad=1
+  fi
   local shell_bin
   shell_bin=$(compgen -G "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-*/chrome-*/chrome-headless-shell" | sort | tail -1)
   if [[ -n "$shell_bin" ]] && ldd "$shell_bin" 2>/dev/null | grep -q 'not found'; then
@@ -162,15 +272,25 @@ check_all() {
   fi
   "$VENV/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null \
     || { echo "missing: venv — $VENV"; bad=1; }
-  if [[ "$WANT_TIMER" != 0 ]] && (( shared )); then
-    cmp -s <(render_cron) "$CRON_FILE" || { echo "missing: catch-up-timer — $CRON_FILE absent or differs from scripts/catch-up.cron"; bad=1; }
-    pgrep -x cron >/dev/null || { echo "missing: cron-daemon — cron is not running"; bad=1; }
+  if (( shared )); then
+    if [[ "$WANT_TIMER" != 0 ]]; then
+      { [[ -f "$CRON_SRC" ]] && cmp -s <(render_cron) "$CRON_FILE"; } || { echo "missing: catch-up-timer — $CRON_FILE absent or differs from scripts/catch-up.cron"; bad=1; }
+    fi
+    if [[ "$WANT_NIGHTLY_TIMER" != 0 ]]; then
+      { [[ -f "$NIGHTLY_CRON_SRC" ]] && cmp -s <(render_nightly_cron) "$NIGHTLY_CRON_FILE"; } || { echo "missing: nightly-timer — $NIGHTLY_CRON_FILE absent or differs from scripts/nightly.cron"; bad=1; }
+    fi
+    if [[ "$WANT_AUTODEPLOY_TIMER" != 0 ]]; then
+      { [[ -f "$AUTODEPLOY_CRON_SRC" ]] && cmp -s <(render_autodeploy_cron) "$AUTODEPLOY_CRON_FILE"; } || { echo "missing: autodeploy-timer — $AUTODEPLOY_CRON_FILE absent or differs from scripts/autodeploy.cron"; bad=1; }
+    fi
+    if [[ "$WANT_TIMER" != 0 || "$WANT_NIGHTLY_TIMER" != 0 || "$WANT_AUTODEPLOY_TIMER" != 0 ]]; then
+      pgrep -x cron >/dev/null || { echo "missing: cron-daemon — cron is not running"; bad=1; }
+    fi
   fi
   return $bad
 }
 
 if [[ -n "$CHECK_ONLY" ]]; then
-  is_canonical || log "not the canonical checkout ($PANOPTES_DIR != $CANONICAL_DIR): skipping shared system files (chromium wrapper, system Node, $CRON_FILE)"
+  is_canonical || log "not the canonical checkout ($PANOPTES_DIR != $CANONICAL_DIR): skipping shared system files (chromium wrapper, $CRON_FILE)"
   check_all; exit $(( $? ? 2 : 0 ))
 fi
 
@@ -179,7 +299,7 @@ mkdir -p "$PANOPTES_TOOLS" "$QA_HOME/cache"
 exec 7>"$PANOPTES_TOOLS/.bootstrap.lock"
 flock -w 1800 7 || { log "another bootstrap is still running after 30 min"; exit 2; }
 
-is_canonical || log "worktree run ($PANOPTES_DIR, canonical $CANONICAL_DIR): skipping shared system files (chromium wrapper, system Node, $CRON_FILE)"
+is_canonical || log "worktree run ($PANOPTES_DIR, canonical $CANONICAL_DIR): skipping shared system files (chromium wrapper, $CRON_FILE)"
 MISSING=$(check_all) && { log "everything present"; exit 0; }
 log "missing before install:"; printf '%s\n' "$MISSING" | sed 's/^/[bootstrap]   /' >&2
 FAILED=()
@@ -187,16 +307,32 @@ SUDO=""; [[ $(id -u) -ne 0 ]] && SUDO="sudo -n"
 # exact item match ("chromium" must not match "chromium-wrapper"); "apt" matches every "apt:<pkg>"
 has() { grep -Eq "^missing: $1([: ]|\$)" <<<"$MISSING"; }
 
-if has apt || has bwrap || has chromium; then
+if has apt || has bwrap; then
   log "apt: installing ${APT_PKGS[*]}"
   if apt_get update -qq >/dev/null \
      && apt_get install -y -qq --no-install-recommends "${APT_PKGS[@]}" >/dev/null; then :
   else FAILED+=("apt install (needs passwordless sudo + network)"); fi
 fi
-if has chromium-wrapper || has chromium; then
-  if [[ -x /usr/lib/chromium/chromium ]]; then
-    $SUDO install -m 755 "$WRAPPER_SRC" "$WRAPPER" || FAILED+=("chromium wrapper install")
-  else FAILED+=("chromium wrapper: Debian chromium not installed"); fi
+if has bwrap-userns; then
+  log "configuring AppArmor profile for bwrap unprivileged userns"
+  install_bwrap_apparmor || FAILED+=("bwrap AppArmor profile")
+fi
+if has gh; then
+  log "installing GitHub CLI (gh)"
+  install_gh_cli || FAILED+=("gh cli install")
+fi
+if has mise; then
+  log "installing mise → $MISE_BIN"
+  mkdir -p "$(dirname "$MISE_BIN")" "$MISE_DATA_DIR"
+  if curl -fsSL https://mise.run | MISE_INSTALL_PATH="$MISE_BIN" sh >/dev/null 2>&1; then :
+  else FAILED+=("mise install"); fi
+fi
+if has "node-$MISE_NODE_VERSION" || has mise; then
+  if m="$(find_mise)"; then
+    log "mise: installing Node $MISE_NODE_VERSION → $MISE_DATA_DIR"
+    mkdir -p "$MISE_DATA_DIR"
+    MISE_DATA_DIR="$MISE_DATA_DIR" "$m" install "node@$MISE_NODE_VERSION" >/dev/null 2>&1 || FAILED+=("mise install node@$MISE_NODE_VERSION")
+  else FAILED+=("mise unavailable for node@$MISE_NODE_VERSION"); fi
 fi
 if has system-node; then
   log "system Node $SYS_NODE_VERSION → $SYS_NODE_DIR (+ links in $SYS_NODE_BIN_DIR)"
@@ -220,7 +356,7 @@ if load_node; then
     log "npm ci (argus)"
     (cd "$PANOPTES_DIR/argus" && npm ci --no-audit --no-fund --loglevel=error >/dev/null) || FAILED+=("npm ci in argus")
   fi
-  if has playwright-browsers || has playwright-deps; then
+  if has chromium || has playwright-deps; then
     PW="$PANOPTES_DIR/argus/node_modules/.bin/playwright"
     if [[ -x "$PW" ]]; then
       log "Playwright chromium → $PLAYWRIGHT_BROWSERS_PATH"
@@ -235,12 +371,23 @@ if load_node; then
     else FAILED+=("playwright CLI missing (argus npm ci failed?)"); fi
   fi
 else FAILED+=("Node $NODE_MAJOR unavailable, skipped npm / Playwright"); fi
+if has chromium-wrapper; then
+  $SUDO install -m 755 "$WRAPPER_SRC" "$WRAPPER" || FAILED+=("chromium wrapper install")
+fi
 if has catch-up-timer; then
   install_catchup_timer || FAILED+=("catch-up timer install")
 fi
-if has cron-daemon || has catch-up-timer; then
-  # no systemd on the box: start the daemon directly (it daemonizes itself); cron re-reads /etc/cron.d every minute
-  pgrep -x cron >/dev/null || { log "starting cron"; $SUDO cron || FAILED+=("start cron"); }
+if has nightly-timer; then
+  install_nightly_timer || FAILED+=("nightly timer install")
+fi
+if has autodeploy-timer; then
+  install_autodeploy_timer || FAILED+=("auto-deploy timer install")
+fi
+if has cron-daemon || has catch-up-timer || has nightly-timer || has autodeploy-timer; then
+  if ! pgrep -x cron >/dev/null; then
+    log "starting cron"
+    ($SUDO systemctl start cron 2>/dev/null || $SUDO cron) || FAILED+=("start cron")
+  fi
 fi
 if has venv; then
   log "python venv → $VENV"

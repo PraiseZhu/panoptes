@@ -1,0 +1,7 @@
+# panoptes auto-deploy (CindyCloud) — installed by scripts/bootstrap-box.sh into /etc/cron.d/panoptes-autodeploy.
+# Every 10 minutes, checks origin/main of PraiseZhu/panoptes: fast-forwards only when on main, clean tracked tree,
+# origin/main strictly ahead, all GitHub Actions runs on target SHA green, and both catch-up.lock & nightly.lock idle.
+# Publishes commit status `panoptes/deployed` via Praise QA App injected by `agent-secret run` (no secrets on disk).
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+*/10 * * * * @USER@ QA_HOME=@QA_HOME@ PANOPTES_DIR=@PANOPTES_DIR@ @AGENT_SECRET_BIN@ run GITHUB_PRAISE_QA_APP_ID GITHUB_PRAISE_QA_APP_KEY -- python3 @PANOPTES_DIR@/scripts/auto-deploy.py >>@QA_HOME@/argus-root/logs/auto-deploy-cron.log 2>&1

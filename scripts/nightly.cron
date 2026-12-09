@@ -1,0 +1,8 @@
+# panoptes nightly (CindyCloud) — installed by scripts/bootstrap-box.sh into /etc/cron.d/panoptes-nightly.
+# Runs once daily at 02:15 Asia/Shanghai (gated by TZ=Asia/Shanghai hour check so host timezone/DST changes never shift it),
+# staggered away from daytime/evening :99 desktop handtests (09:00-23:59 CST) and capped at --burst-cutoff 07:30 CST.
+# Tests @TARGET_REPO@ only, uses dedicated @QA_HOME@, injects secrets via `agent-secret run` (never on disk),
+# and shares nightly.lock with catch-up so strictly one QA test runs at a time.
+SHELL=/bin/bash
+PATH=@MISE_BIN_DIR@:/usr/local/bin:/usr/bin:/bin
+15 * * * * @USER@ [ "$(TZ=Asia/Shanghai date +\%H)" = "02" ] && QA_HOME=@QA_HOME@ MISE_DATA_DIR=@MISE_DATA_DIR@ PANOPTES_MISE_BIN=@MISE_BIN@ PANOPTES_MACHINE=cindy-cloud PANOPTES_QA_SLOTS=1 PANOPTES_ONMERGE_CONCURRENT=0 ARGUS_MAX_PARALLEL=1 ARGUS_UNIT_SHARDS=1 ARGUS_LLM_MODEL=deepseek/deepseek-flash:discount @AGENT_SECRET_BIN@ run @SECRET_NAMES@ -- bash -c 'export QA_LLM_API_KEY="${@LLM_API_KEY_SECRET@:-${QA_LLM_API_KEY:-}}" GITHUB_PACKAGES_READ_TOKEN="${@PACKAGES_TOKEN_SECRET@:-${GITHUB_PACKAGES_READ_TOKEN:-}}"; exec "$@"' _ @PANOPTES_DIR@/run-nightly.sh --repo @TARGET_REPO@ --trigger catch-up --quota-pool production --write-merged --burst-cutoff 07:30 --wait-lock 14400 --no-issues >>@QA_HOME@/argus-root/logs/nightly-cron.log 2>&1

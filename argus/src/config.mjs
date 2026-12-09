@@ -130,7 +130,7 @@ export function normalizePem(raw) {
   if (typeof raw !== 'string') return ''
   const trimmed = raw.trim()
   if (!trimmed) return ''
-  return trimmed.includes('\n') ? trimmed : trimmed.replace(/\\n/g, '\n')
+  return (trimmed.includes('\n') ? trimmed : trimmed.replace(/\\n/g, '\n')).trim()
 }
 
 export function loadSecrets(path = SECRETS_FILE, env = process.env) {

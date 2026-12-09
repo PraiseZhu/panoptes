@@ -1,8 +1,8 @@
-# panoptes catch-up — installed by scripts/bootstrap-box.sh into /etc/cron.d/panoptes-catch-up (do not edit there;
-# a box replacement wipes /etc, the next bootstrap re-installs it). Pure script, no model calls: every Beijing hour at :07 (since 10-30; on odd hours run-nightly.sh skips at once when MemAvailable < 6144 MB or SwapFree < 4096 MB),
-# list PRs merged yesterday + today (Asia/Shanghai), test only those without a matching reports/merged/PR-N.json
-# (through the run lock), exit 0 within seconds when nothing is missing. run-nightly.sh also sweeps stale /tmp/argus-*
-# dirs (scripts/sweep-tmp.sh, > 24 h, not in use) at every start, i.e. on every cron tick.
+# panoptes catch-up (CindyCloud) — installed by scripts/bootstrap-box.sh into /etc/cron.d/panoptes-catch-up.
+# Pure script, no model calls when nothing is missing: every Beijing hour at :07, checks PRs merged yesterday + today
+# (Asia/Shanghai) on @TARGET_REPO@ only, tests missing merged PRs one at a time through nightly.lock (PANOPTES_QA_SLOTS=1,
+# PANOPTES_ONMERGE_CONCURRENT=0). Secrets are injected in-memory via `agent-secret run` (never written to disk).
+# CindyCloud (2 vCPU / 7.5G RAM / 2G Swap) memory gate: normal 2560 MiB / floor 2048 MiB / swap 512 MiB, 1 shard.
 SHELL=/bin/bash
-PATH=/usr/local/bin:/usr/bin:/bin
-7 * * * * @USER@ QA_HOME=@QA_HOME@ @PANOPTES_DIR@/run-nightly.sh --catch-up --trigger catch-up --wait-lock 14400 >>@QA_HOME@/argus-root/logs/catch-up-cron.log 2>&1
+PATH=@MISE_BIN_DIR@:/usr/local/bin:/usr/bin:/bin
+7 * * * * @USER@ QA_HOME=@QA_HOME@ MISE_DATA_DIR=@MISE_DATA_DIR@ PANOPTES_MISE_BIN=@MISE_BIN@ PANOPTES_MACHINE=cindy-cloud PANOPTES_QA_SLOTS=1 PANOPTES_ONMERGE_CONCURRENT=0 ARGUS_MAX_PARALLEL=1 ARGUS_UNIT_SHARDS=1 ARGUS_LLM_MODEL=deepseek/deepseek-flash:discount @AGENT_SECRET_BIN@ run @SECRET_NAMES@ -- bash -c 'export QA_LLM_API_KEY="${@LLM_API_KEY_SECRET@:-${QA_LLM_API_KEY:-}}" GITHUB_PACKAGES_READ_TOKEN="${@PACKAGES_TOKEN_SECRET@:-${GITHUB_PACKAGES_READ_TOKEN:-}}"; exec "$@"' _ @PANOPTES_DIR@/run-nightly.sh --catch-up --repo @TARGET_REPO@ --trigger catch-up --wait-lock 14400 >>@QA_HOME@/argus-root/logs/catch-up-cron.log 2>&1

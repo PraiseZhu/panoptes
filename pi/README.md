@@ -1,13 +1,15 @@
 # Pi 线（pi/）
 
+> **2026-12-09 停用说明**：Pi 线（PR 机器人、自修复、日报、外发通知等 `pi/` 作业）随旧测试盒退役已停，未迁移到 CindyCloud。本目录仅保留代码与历史参考；CindyCloud 上的合并后测试、夜间测试与自动更新见根目录 [README.md](../README.md)（其中 `pi/bin/deploy_status.py` 与 `pi/bin/ghtoken.py` 仍被部署状态查询与自动更新复用）。
+
 Praise 的自动化全家：修 PR bot、测试系统自修、日报 / 跟进 / 外发、本机看护。原来在 `/workspace/pi-fallback`，10-24 并入 panoptes（Praise 定：不新建仓库）。
 详细的运行说明、历史和规则在 `docs/pi/README.md`；修 PR bot 的岗位说明在 `/workspace/fleet-standards/Praise-PR.md`。
 
-## 三类存放位置
+## 三类存放位置（历史架构参考）
 
 | 类别 | 位置 | 备份 | 清理 |
 |---|---|---|---|
-| 代码 | `/workspace/panoptes/pi`（部署签出；开发在 worktree，走 PR） | GitHub + 每日 bundle | 不清 |
+| 代码 | `$PANOPTES_DIR/pi`（部署签出；开发在 worktree，走 PR） | GitHub + 每日 bundle | 不清 |
 | 要留的数据 | `/workspace/mivo-qa/pi/`：`out/`（各作业的状态、台账、日志）、`takeover/`（接管标记）、`outbound-enabled`、`outbound-disabled-types` | 每小时备份 | 按 `conf/janitor.json` |
 | 用完就扔 | `/workspace/pi-work/`：`clones/ wt/ cache/ tmp/ .trash/ locks/` | 不备份 | 秒清 |
 
@@ -43,7 +45,7 @@ bot 建的、用完就扔的东西只放在 `/workspace/pi-work/`（`bin/workroo
   - 测试证据 `argus-root/app/evidence/nightly/<日期>`：留 7 天、总量上限 3G（先删最老的，最新 2 天永远不删）；`cache/step-results`：留 14 天。每小时一次。
   - 剩余空间低于 15G：加紧模式（回收站立即清、缓存只留 1 份、证据上限减半），看门狗私信。
 - 硬边界：删之前把路径解析成真实路径，必须在 `/workspace/pi-work/` 或上面两个数据目录里；软链接不跟随；人建的工作树和分支、
-  `/workspace/mivo-canvas-plugin`、`/workspace/panoptes` 部署签出、`~/.claude`、`~/.config` 一律不碰。
+  产品仓签出、`$PANOPTES_DIR` 部署签出、`~/.claude`、`~/.config` 一律不碰。
 
 **开关**：`conf/janitor.json` 的 `"enforce"`。`false` = 演练：每个决定都写进 `out/janitor/last.json` 和 `out/logs/janitor-<日期>.log`，
 什么都不删（例外：回收站里本来就是作业扔掉的东西，照清）。上线先演练 24 小时，看过日志没有误删再改成 `true`（走 PR）。
@@ -119,7 +121,7 @@ bot 建的、用完就扔的东西只放在 `/workspace/pi-work/`（`bin/workroo
 **内存门**：每启动一个之前都等 `prwatch.headroom_mb()` ≥ `ADMIT_FREE_MB` + 这个任务的峰值（自由任务按 `PI_DISPATCH_PEAK_MB`，默认 1536；工单按学到的修复峰值）；prwatch 派修复时也把这些任务算进去。不设固定上限。`--max-wait`（默认 7200 秒）内一直没放行的就不启动，返回码 3。
 
 ```bash
-P=/workspace/panoptes/pi/bin/pi-dispatch
+P=$PANOPTES_DIR/pi/bin/pi-dispatch
 $P --caller <你的bot名> --prompt "任务说明" --repo /workspace/<仓库> [--ref origin/main] [--tier work]   # 新工作树 + 新分支 dispatch/<caller>-<id>
 $P --caller <你的bot名> --prompt "只读问题" --cwd /workspace/<目录> --tier quick                        # 只读，不建工作树
 $P --caller <你的bot名> --tasks tasks.jsonl   # 每行 {"prompt","cwd"|"repo","ref","name","tier","write","web","timeout"}，多个并行
@@ -147,7 +149,7 @@ $P --status [--caller <名>]
 | `/tmp` | 在 bot 工作树里的调用：一个私有的 `/tmp`（`/workspace/pi-work/tmp/sbx-*`，调用结束就删），看不到机器上真正的 /tmp；其他调用照旧 |
 
 改不了的包括：panoptes 部署签出（bot 自己的代码）、人的签出、别的单子的工作树、`/workspace/mivo-qa/pi` 的开关和台账、家目录。
-2026-10-24 实测：mivo 工作树里 vitest、eslint、tsc、git add/stash 在沙箱内外结果一致；一次真实模型调用能在工作树里写文件，写 `/workspace/panoptes` 被拒。
+2026-10-24 实测：mivo 工作树里 vitest、eslint、tsc、git add/stash 在沙箱内外结果一致；一次真实模型调用能在工作树里写文件，写 `$PANOPTES_DIR` 被拒。
 单测 `test/test_model_env.py`（机器允许 bwrap 时会真的跑一次，按真实磁盘上的结果判断）。`PI_NO_SANDBOX=1` 只用于排查问题。
 
 ### fleet_status（11-11，只读汇总，ORG.md 第 7 条）

@@ -1,4 +1,6 @@
-# Pi line · 2026-10-23 建，北京时间
+# Pi line · 2026-10-23 建，北京时间（历史存档）
+
+> **2026-12-09 停用说明**：Pi 线已随旧测试盒退役停止，未迁移到 CindyCloud。下文均为旧测试盒运行期的历史记录；当前 CindyCloud 部署与自动更新见根目录 [README.md](../../README.md)。
 
 > **2026-10-24：Pi 线并入 panoptes。** 代码在 `pi/`（部署在 `/workspace/panoptes/pi`），要留的数据在 `/workspace/mivo-qa/pi/`，用完就扔的工作目录在 `/workspace/pi-work/`。下文的路径已经换成新位置；10-23 的验收、对比记录和迁移简报保留原来的 `/workspace/pi-fallback/...` 写法（各文件顶部有说明）。改动只走 PR。
 
