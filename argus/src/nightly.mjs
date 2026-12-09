@@ -1159,7 +1159,8 @@ export async function runCodeReview({ out, repo, pr, files, prDiff, sha, baseSha
     if (cr.error?.kind === 'severity-standard') health.qa_tool_failures.push({ pr: number, stage: 'code-review', message: cr.error.message })
     else health.llm_errors.push({ pr: number, stage: 'code-review', model: LLM_MODEL, ...cr.error })
     // ran: false = the review itself did not complete (model/gateway error, or the severity pin failed); status carries the failure kind
-    out.code_review = { status: cr.status, ran: false, error: cr.error, ...(cr.fallback ? { fallback: cr.fallback } : {}) }
+    // conclusion 'none' + display_zh：模型回空 / 非 JSON / 网关出错 = 审查无结论（#341），verdictOf 不会因此给 clean
+    out.code_review = { status: cr.status, ran: false, ...(cr.conclusion ? { conclusion: cr.conclusion, display_zh: cr.display_zh, max_completion_tokens: cr.max_completion_tokens } : {}), error: cr.error, ...(cr.fallback ? { fallback: cr.fallback } : {}) }
     return
   }
   if (cr.gateError) health.qa_tool_failures.push({ pr: number, stage: 'ming-qa assert-code-review', message: cr.gateError.message })
@@ -1376,6 +1377,8 @@ export function verdictOf(pr) {
   if ((pr.dimensions_missing ?? []).length) return 'partially-verified'
   // 代码审查因每日额度用尽没做：不能说 clean
   if (pr.code_review?.status === 'capped') return 'partially-verified'
+  // 代码审查没拿到结论（审查无结论，#341）：和额度用尽同理（REPORT-STYLE「代码审查调用失败」），不能说 clean
+  if (pr.code_review?.conclusion === 'none') return 'partially-verified'
   return 'clean'
 }
 
