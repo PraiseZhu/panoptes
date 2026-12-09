@@ -87,6 +87,16 @@ test('跳过画布单测不会让 #84 这类 PR 变成「部分验证」：白�
   assert.equal(verdictOf(pr), verdictOf({ ...pr, ...before }))
 })
 
+test('画布单测时限按 CindyCloud 实测定：40 分钟，不分片', () => {
+  // 2026-12-09 CindyCloud（2 vCPU / 7.5G）放开超时实测新仓 #75 合并提交：mise run test:canvas 24 分 42 秒（1482 s）、exit 0、
+  // 1158 个文件通过、峰值内存 1.1 GB、只用满 1 个核。原 25 分钟时限卡在边上（正式跑多一层沙箱，#75/#82/#84 三轮全超时）。
+  // 40 分钟 ≈ 实测 1.6 倍；不分片（一次只跑一个测试、不加并发，实测也不需要）
+  const canvas = profile.steps.find((s) => s.id === 'canvas-unit')
+  assert.equal(canvas.timeoutMin, 40)
+  assert.ok(canvas.timeoutMin * 60 >= 1482 * 1.5, '时限至少留实测 1.5 倍')
+  assert.equal(canvas.shard, undefined)
+})
+
 test('档案校验：skipWhenOnlyChanged 写错或写在安装步骤上直接报错', () => {
   assert.doesNotThrow(() => validateChangeScope('p', { id: 'a', kind: 'product' }))
   assert.doesNotThrow(() => validateChangeScope('p', { id: 'a', kind: 'product', skipWhenOnlyChanged: { paths: ['docs/**'], reasonZh: '只改文档' } }))
