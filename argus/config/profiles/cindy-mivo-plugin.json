@@ -7,7 +7,7 @@
     "MISE_TRUSTED_CONFIG_PATHS": "${SRC}/mise.toml"
   },
   "steps": [
-    { "id": "install", "nameZh": "安装画布依赖", "kind": "setup", "cmd": ["mise", "run", "install:canvas"], "timeoutMin": 15 },
+    { "id": "install", "nameZh": "安装画布依赖", "kind": "setup", "npmPackagesTokenEnv": "GITHUB_PACKAGES_READ_TOKEN", "cmd": ["mise", "run", "install:canvas"], "timeoutMin": 15 },
     { "id": "design-system-unit", "nameZh": "设计系统单测", "kind": "product", "cmd": ["mise", "run", "test:design-system"], "timeoutMin": 10 },
     { "id": "verify-design-system", "nameZh": "设计系统约束检查", "kind": "quality", "cmd": ["mise", "run", "verify:design-system"], "timeoutMin": 10 },
     { "id": "canvas-unit", "nameZh": "画布单测", "kind": "product", "cmd": ["mise", "run", "test:canvas"], "timeoutMin": 25 },

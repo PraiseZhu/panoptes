@@ -1,6 +1,8 @@
 # QA fleet rollout
 
-Deployment is performed by the existing `opsdeploy` path after review. This PR does not SSH to the Grokbot host, edit cron, change `$QA_HOME`, or switch the production mode. `qa-fleet-preflight.mjs` is a read only gate: it requires full source/runtime SHAs, all lane entries, cron inventory, host permissions and the `git`, Node 24, Python and bubblewrap dependencies. The host inventory is supplied by the operator and is never inferred from a passing CI job.
+> **2026-12-09 迁移说明**：旧测试盒与 Pi 线已退役停止，未迁移到 CindyCloud。panoptes 的合并后测试与夜间测试已迁至 **CindyCloud**（`cindy-cloud`，`ubuntu`，只测 `xindong/cindy-mivo-plugin`），自动部署改为独立脚本 `scripts/auto-deploy.py`（`/etc/cron.d/panoptes-autodeploy`）。模型网关与密钥经 `agent-secret run` 注入 `LITELLM_CINDY_BASE_URL` 与 `LITELLM_MIVO_CHANGELOG_API_KEY`（**与合并致谢共用 key**，测试保持严格单并发串行并保留每日模型调用配额机制）；`@xindong` 私有包令牌 `GITHUB_PACKAGES_READ_TOKEN` 仅在安装依赖（`setup`）步骤由 `agent-secret run GITHUB_PACKAGES_READ_TOKEN -- <安装依赖命令>` 注入，不注入外层与 PR 测试步骤，不落地明文。
+
+Deployment on CindyCloud is performed by `scripts/auto-deploy.py` (every 10 minutes via `scripts/autodeploy.cron`) after CI passes. This doc also preserves the fleet preflight/rollback operator contract (`qa-fleet-preflight.mjs`). `qa-fleet-preflight.mjs` is a read only gate: it requires full source/runtime SHAs, all lane entries, cron inventory, host permissions and the `git`, Node 24, Python and bubblewrap dependencies. The host inventory is supplied by the operator and is never inferred from a passing CI job.
 
 Run the rollout in this order:
 
@@ -32,9 +34,9 @@ Pi model calls prepend the lane brief in `lib.pi`. `grokline` returns `qa_standa
 
 The existing `opsdeploy` fast-forwards main; it does not check out an earlier SHA. The rollback plan names the previous complete source SHA for an operator authorized to restore the runtime. Keep product actions disabled in rollback until that restoration is verified. This PR neither performs that restoration nor claims a fast-forward is an exact-SHA rollback.
 
-## 立即部署
+## 立即部署（CindyCloud）
 
-正常情况下不用做任何事：`opsdeploy` 每 10 分钟检查一次，main 有新提交、CI 全绿、两把 panoptes 锁空闲时自己快进部署。只有必须马上部署、又有测试一直占着锁时，才按下面的顺序做。不要为了抢部署时机停掉正在跑的测试。
+正常情况下不用做任何事：`scripts/auto-deploy.py`（`/etc/cron.d/panoptes-autodeploy`）每 10 分钟检查一次，`main` 有新提交、CI 全绿、`$QA_HOME/argus-root/{catch-up,nightly}.lock` 空闲时自己快进部署，并用 Praise QA App 写入 `panoptes/deployed` 提交状态。只有必须马上部署、又有测试一直占着锁时，才按下面的顺序做。不要为了抢部署时机停掉正在跑的测试。
 
 1. **先查当前部署版本。** 任何能读本仓的 gh 登录都能查，不用登录主机：
 
@@ -43,22 +45,26 @@ The existing `opsdeploy` fast-forwards main; it does not check out an earlier SH
    gh api repos/PraiseZhu/panoptes/commits/<目标 sha>/statuses --jq '.[] | select(.context == "panoptes/deployed")'
    ```
 
-   已经是目标版本（或更新）就停手，后面几步都不做。查不到部署状态时，看主机 `out/ops/env-<日>.md` 里最近的「部署」和「部署状态」两行。
-2. **打开排空开关**（主机上，有当次部署授权的人做）：`touch /workspace/mivo-qa/pi/panoptes-drain`。之后新作业不再启动：`pi/bin/run.sh` 只放行 opsdeploy、opsenv、watchdog 和机器维护作业，`run-nightly.sh` 不启动任何测试（都记一行「排空中，跳过」后退出 0）。已经在跑的作业继续跑完。
-3. **等两把 panoptes 锁释放**（部署时 `opsenv.deploy()` 要拿的就是这两把）：
+   已经是目标版本（或更新）就停手，后面几步都不做。查不到部署状态时，看主机 `$QA_HOME/argus-root/logs/auto-deploy.log`。
+2. **打开排空开关**（CindyCloud 主机上，有当次部署授权的人做）：`touch "${PI_STATE:-$QA_HOME/pi}/panoptes-drain"`。之后 `run-nightly.sh` 不启动任何测试（记一行「排空中，跳过」后退出 0）。已经在跑的作业继续跑完。
+3. **等两把 panoptes 锁释放**（部署时 `scripts/auto-deploy.py` 要拿的就是这两把）：
 
    ```sh
-   until flock -n /workspace/mivo-qa/argus-root/catch-up.lock true && flock -n /workspace/mivo-qa/argus-root/nightly.lock true; do sleep 60; done
+   until flock -n "$QA_HOME/argus-root/catch-up.lock" true && flock -n "$QA_HOME/argus-root/nightly.lock" true; do sleep 60; done
    ```
 
    这条命令只确认那一刻锁是空的，不替部署占着锁。开关打开前就已启动、正在排队等锁的测试算在跑的作业，会照常拿锁跑完，所以可能要多等几轮。
-4. **运行 opsdeploy 并确认真的部署了**：`/workspace/panoptes/pi/bin/run.sh opsdeploy`（排空开关不拦它；不手动跑也会在 10 分钟内自己跑）。退出码 0 不代表已部署：要看 `/workspace/mivo-qa/pi/out/ops/env-<日>.md` 是否多出「- 部署: <旧> → <新>」和「- 部署状态已发布：panoptes/deployed @ <新>」（或「部署状态未发布：<原因码>」）。没有「- 部署:」这一行（`out/logs/opsdeploy-<日>.log` 里是「等 panoptes 空闲」或「等 <sha> 的 CI」），说明锁又被占了或条件没满足：回到第 3 步，开关保持打开，不要进入第 5 步。
-5. **关闭排空开关**（只在第 4 步看到「- 部署:」行之后）：`rm -f /workspace/mivo-qa/pi/panoptes-drain`。开关开着超过 2 小时，看门狗会告警。
+4. **运行自动更新并确认真的部署了**：
+
+   ```sh
+   agent-secret run GITHUB_PRAISE_QA_APP_ID GITHUB_PRAISE_QA_APP_KEY -- python3 "$PANOPTES_DIR/scripts/auto-deploy.py" --json
+   ```
+
+   确认返回 `"action": "deployed"` 与 `"status_published": true`（详见 `$QA_HOME/argus-root/logs/auto-deploy.log`）。若返回 `qa_busy` 或 `ci_not_green`，保持排空开关打开、回到第 3 步。
+5. **关闭排空开关**（只在第 4 步确认 `deployed` 之后）：`rm -f "${PI_STATE:-$QA_HOME/pi}/panoptes-drain"`。
 6. **核对部署状态**：再跑一次第 1 步的命令，确认当前部署就是目标版本。
 
-排空期间被跳过的东西：合并即测（mergewatch）启动的测试直接退出，mergewatch 会按原有退避重试，最多 3 次；没测上的已合并 PR 在关掉开关后由每小时的补测（catch-up）补上。按北京时间定点跑的作业（日报、交接等）错过的那一轮不会补跑，所以开关要尽快关。
-
-部署状态发布失败不影响部署本身，env 文件里记「- 部署状态未发布：<原因码>」：`no_credential`（主机上拿不到 Praise QA App 令牌）、`no_installation`、`no_statuses_permission`（App 没有 Commit statuses 写权限）、`http_<状态码>`、`network_error`、`bad_sha`、`error_<异常名>`。原因码里不含令牌和返回正文。
+部署状态发布失败不影响部署本身，结果里记 `status_reason`：`no_credential`（主机上拿不到 Praise QA App 令牌）、`no_installation`、`no_statuses_permission`（App 没有 Commit statuses 写权限）、`http_<状态码>`、`network_error`、`bad_sha`、`error_<异常名>`。原因码里不含令牌和返回正文。
 
 ## Exact source restoration (authorized operator only)
 

@@ -1,23 +1,24 @@
 #!/usr/bin/env node
 // 用飞书 Mivo 机器人给指定 open_id 发纯文本私信。
 // 用法：node send-feishu-dm.mjs --open-id <id> --text-file <path> [--dedupe-key <key>] [--allow-owner]
-// 凭证：MIVO_FEISHU_APP_ID、MIVO_FEISHU_APP_SECRET（都必填，绝不输出）；环境变量优先，
-//       否则从 $QA_SECRETS_FILE（默认 /home/box/.config/mivo-qa/secrets.env）读取。
-// 路径：$QA_HOME（默认 /workspace/mivo-qa；旧名 MIVO_QA_ROOT 仍可用）下的 author-map.json / feishu-sent.json，
+// 凭证：MIVO_FEISHU_APP_ID、MIVO_FEISHU_APP_SECRET（都必填，绝不输出）；环境变量优先（CindyCloud 用 agent-secret run 注入），
+//       否则从 $QA_SECRETS_FILE（默认 $HOME/.config/mivo-qa/secrets.env）读取。
+// 路径：$QA_HOME（默认 $HOME/mivo-qa-cindy-mivo；旧名 MIVO_QA_ROOT 仍可用）下的 author-map.json / feishu-sent.json，
 //       可分别用 MIVO_QA_AUTHOR_MAP / MIVO_QA_FEISHU_SENT 覆盖。
 // 护栏：
 //   - open_id 必须出现在 author-map.json 里（mivo_authors 或 roster）
 //   - author-map 里 notify_via_feishu=false 的 open_id，除非传 --allow-owner，否则拒绝
 //   - 传了 --dedupe-key 时查/写 feishu-sent.json，key 已存在则跳过
 import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 
 const API = 'https://open.feishu.cn/open-apis'
-const ROOT = process.env.QA_HOME || process.env.MIVO_QA_ROOT || '/workspace/mivo-qa'
+const ROOT = process.env.QA_HOME || process.env.MIVO_QA_ROOT || join(homedir(), 'mivo-qa-cindy-mivo')
 const AUTHOR_MAP = process.env.MIVO_QA_AUTHOR_MAP || join(ROOT, 'author-map.json')
 const SENT_LOG = process.env.MIVO_QA_FEISHU_SENT || join(ROOT, 'feishu-sent.json')
-const SECRETS_FILE = process.env.QA_SECRETS_FILE || '/home/box/.config/mivo-qa/secrets.env'
+const SECRETS_FILE = process.env.QA_SECRETS_FILE || join(homedir(), '.config/mivo-qa/secrets.env')
 const USAGE = `用法 / usage:
   node send-feishu-dm.mjs --open-id <id> --text-file <path> [--dedupe-key <key>] [--allow-owner]
 

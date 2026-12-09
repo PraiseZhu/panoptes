@@ -10,25 +10,45 @@
 # is used. The Debian package files stay untouched.
 set -u
 
-LIBDIR=/usr/lib/chromium
-APPNAME=chromium
+BROWSER_BIN=""
+if [ -x /usr/lib/chromium/chromium ]; then
+  BROWSER_BIN=/usr/lib/chromium/chromium
+elif [ -x /opt/google/chrome/google-chrome ]; then
+  BROWSER_BIN=/opt/google/chrome/google-chrome
+elif [ -x /usr/bin/google-chrome ]; then
+  BROWSER_BIN=/usr/bin/google-chrome
+elif [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
+  for cand in "$PLAYWRIGHT_BROWSERS_PATH"/chromium-*/chrome-linux*/chrome; do
+    if [ -x "$cand" ]; then BROWSER_BIN="$cand"; fi
+  done
+fi
 
-# Rarely used launcher options (help, gdb, temp profile): hand over to the Debian launcher unchanged.
-for a in "$@"; do
-  case "$a" in
-    -h|--help|-help|-g|--debug|--temp-profile) exec /usr/bin/chromium "$@" ;;
-    --) break ;;
-  esac
-done
+if [ -z "$BROWSER_BIN" ]; then
+  echo "panoptes chromium wrapper: no Chromium / Chrome binary found" >&2
+  exit 127
+fi
+
+# Rarely used launcher options (help, gdb, temp profile) on Debian chromium: hand over unchanged.
+if [ "$BROWSER_BIN" = "/usr/lib/chromium/chromium" ] && [ -x /usr/bin/chromium ]; then
+  for a in "$@"; do
+    case "$a" in
+      -h|--help|-help|-g|--debug|--temp-profile) exec /usr/bin/chromium "$@" ;;
+      --) break ;;
+    esac
+  done
+fi
 
 CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-}"
-for file in /etc/chromium.d/*; do
-  case "$file" in
-    /etc/chromium.d/README|/etc/chromium.d/dev-shm|*.dpkg*) continue ;;
-  esac
-  # shellcheck disable=SC1090
-  . "$file"
-done
+if [ -d /etc/chromium.d ]; then
+  for file in /etc/chromium.d/*; do
+    [ -e "$file" ] || continue
+    case "$file" in
+      /etc/chromium.d/README|/etc/chromium.d/dev-shm|*.dpkg*) continue ;;
+    esac
+    # shellcheck disable=SC1090
+    . "$file"
+  done
+fi
 
 # Fixed /dev/shm check (see header); 3.8 GB threshold as in Debian's dev-shm
 shm_avail=$(findmnt -bnr -o avail -T /dev/shm 2>/dev/null | head -n1)
@@ -37,9 +57,9 @@ if [ "$shm_avail" -lt 4080218931 ]; then
   CHROMIUM_FLAGS="$CHROMIUM_FLAGS --disable-dev-shm-usage"
 fi
 
-export CHROME_WRAPPER="${CHROME_WRAPPER:-/usr/local/bin/$APPNAME}"
+export CHROME_WRAPPER="${CHROME_WRAPPER:-/usr/local/bin/chromium}"
 export CHROME_DESKTOP="chromium.desktop"
-export CHROME_VERSION_EXTRA="built on Debian GNU/Linux (panoptes wrapper)"
+export CHROME_VERSION_EXTRA="built on Linux (panoptes wrapper)"
 
 case " $CHROMIUM_FLAGS $* " in
   *" --enable-remote-extensions "*) ;;
@@ -52,4 +72,4 @@ esac
 export CHROMIUM_FLAGS
 
 # shellcheck disable=SC2086  # CHROMIUM_FLAGS is a word list, as in the Debian launcher
-exec "$LIBDIR/$APPNAME" $CHROMIUM_FLAGS "$@"
+exec "$BROWSER_BIN" $CHROMIUM_FLAGS "$@"

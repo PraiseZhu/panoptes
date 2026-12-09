@@ -56,23 +56,24 @@
 #   -h, --help    print this help
 #
 # Environment (all optional):
-#   QA_HOME            data dir: argus-root/, reports/, cache/ms-playwright, .venv   (default /workspace/mivo-qa)
-#   QA_SECRETS_FILE    secrets env file, see secrets.env.example        (default /home/box/.config/mivo-qa/secrets.env)
+#   QA_HOME            data dir: argus-root/, reports/, cache/ms-playwright, .venv   (default $HOME/mivo-qa-cindy-mivo)
+#   QA_SECRETS_FILE    optional secrets env file (not needed when secrets come from agent-secret run env)
 #   PANOPTES_DIR       code dir (argus/, ming-qa/)                       (default: this script's directory)
-#   PANOPTES_NVM_DIR   nvm with Node 24                                  (default /workspace/_tools/nvm)
+#   PANOPTES_MACHINE   machine preset (e.g. cindy-cloud: 1 shard, 2560/2048 MiB mem gate, 512 MiB swap)
+#   PANOPTES_NVM_DIR   nvm with Node 24                                  (default $HOME/.local/share/panoptes/tools/nvm)
 #   PANOPTES_BOOTSTRAP=0  do not auto-install missing dependencies (the self-check still runs and is reported)
 #
-# Self-check: every run first runs scripts/bootstrap-box.sh --check; anything missing (Node 24, argus npm deps,
-# chromium + launcher, Playwright browsers / deps, bubblewrap, ming-qa venv) is installed by scripts/bootstrap-box.sh
-# (log: $QA_HOME/argus-root/logs/bootstrap-*.log). What was missing / installed / still missing goes into the report's
-# system_health (qa_tool_failures stage "bootstrap", env_problems). If Node 24 itself is still missing, a minimal
-# report with system_health.status "failed" is written (never over an existing report) and the exit code is 3.
-#   ARGUS_LLM_MODEL    review/summary model                              (default openai/gpt-6-luna)
+# Self-check: every run first runs scripts/bootstrap-box.sh --check; anything missing (Node 24, mise + Node 26.3.0,
+# argus npm deps, chromium + launcher, Playwright browsers / deps, bubblewrap, ming-qa venv) is installed by
+# scripts/bootstrap-box.sh (log: $QA_HOME/argus-root/logs/bootstrap-*.log). What was missing / installed / still missing
+# goes into the report's system_health (qa_tool_failures stage "bootstrap", env_problems). If Node 24 itself is still
+# missing, a minimal report with system_health.status "failed" is written (never over an existing report) and exit code is 3.
+#   ARGUS_LLM_MODEL    review/summary model                              (default deepseek/deepseek-flash:discount)
 #
 # Output: $QA_HOME/reports/YYYY-MM-DD.json  (logs: $QA_HOME/argus-root/logs)
 # Exit codes: 0 ok/degraded, 3 pipeline failed or QA environment broken (see system_health), 1 usage/config error,
-#             75 another run active / lock wait timed out, 76 skipped for low memory (memory gate below: still < 8 GB after
-#             30 min and below the 6 GB degraded floor (one shard); nothing ran, catch-up retries it without counting an attempt; mergewatch requeue counts it as one of its MAX_TRIES).
+#             75 another run active / lock wait timed out, 76 skipped for low memory (below 1-shard floor after
+#             PANOPTES_MEM_WAIT_S; nothing ran, catch-up retries it without counting an attempt).
 set -euo pipefail
 # Pin umask to 022 (QA once ran under 002: fixture dirs became 0775 → false RUNNER_OWNER_MISMATCH on mivo #1385).
 # The inherited value is passed on so system_health can record it; the Node side checks the actual umask.
@@ -80,8 +81,21 @@ PANOPTES_INHERITED_UMASK="$(umask)"; export PANOPTES_INHERITED_UMASK
 umask 022
 
 PANOPTES_DIR="${PANOPTES_DIR:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)}"
-QA_HOME="${QA_HOME:-/workspace/mivo-qa}"
-SECRETS="${QA_SECRETS_FILE:-/home/box/.config/mivo-qa/secrets.env}"
+QA_HOME="${QA_HOME:-$HOME/mivo-qa-cindy-mivo}"
+SECRETS="${QA_SECRETS_FILE:-}"
+if [[ "${PANOPTES_MACHINE:-}" == "cindy-cloud" ]]; then
+  export PANOPTES_NORMAL_SHARDS="${PANOPTES_NORMAL_SHARDS:-1}"
+  export PANOPTES_MIN_MEM_MB="${PANOPTES_MIN_MEM_MB:-2560}"
+  export PANOPTES_DEGRADED_MEM_MB="${PANOPTES_DEGRADED_MEM_MB:-2048}"
+  export PANOPTES_MIN_SWAP_MB="${PANOPTES_MIN_SWAP_MB:-512}"
+  export PANOPTES_ODD_MIN_MEM_MB="${PANOPTES_ODD_MIN_MEM_MB:-2560}"
+  export PANOPTES_ODD_MIN_SWAP_MB="${PANOPTES_ODD_MIN_SWAP_MB:-512}"
+  export PANOPTES_ONMERGE_CONCURRENT="${PANOPTES_ONMERGE_CONCURRENT:-0}"
+  export ARGUS_VERIFY_MODEL="${ARGUS_VERIFY_MODEL:-xiaomi/mimo-v2.6-pro}"
+  if [[ -z "${PANOPTES_AGENT_SECRET_BIN:-}" && -x /usr/local/bin/agent-secret ]]; then
+    export PANOPTES_AGENT_SECRET_BIN="/usr/local/bin/agent-secret"
+  fi
+fi
 
 # Launch / exit lines in control.log (before any lock, on every exit path) so an interrupted or queued run is visible.
 mkdir -p "$QA_HOME/argus-root/logs" 2>/dev/null || true
@@ -183,10 +197,9 @@ if [[ -n "$CATCH_UP" && "${PANOPTES_CATCHUP_GATE:-}" == "even" ]]; then
   fi
 fi
 
-# Hourly catch-up (10-30, ops; /workspace/pi-work/diag-1030/catchup-hourly-mem.md): the cron tick no longer sets
-# PANOPTES_CATCHUP_GATE=even, so it runs every Beijing hour. The odd-hour ticks are the new, extra ones: they check memory
-# BEFORE any lock or memory wait and skip at once (exit 0, one line) below the one-shard row (MemAvailable < 6144 MB) or with
-# SwapFree < 4096 MB; deferring one costs at most an hour. Even hours, mergewatch (event) and manual runs keep the existing gate.
+# Hourly catch-up: runs every Beijing hour at :07. Odd-hour ticks check memory BEFORE any lock or memory wait and skip
+# at once (exit 0, one line) when MemAvailable < PANOPTES_ODD_MIN_MEM_MB or SwapFree < PANOPTES_ODD_MIN_SWAP_MB;
+# deferring one costs at most an hour. Even hours, event and manual runs use the normal slot memory gate.
 if [[ -n "$CATCH_UP" && "$TRIGGER" == "catch-up" && -z "${PANOPTES_CATCHUP_GATE:-}" ]]; then
   BJ_HOUR="${PANOPTES_FAKE_BJ_HOUR:-$(TZ=Asia/Shanghai date +%H)}"
   if (( 10#$BJ_HOUR % 2 != 0 )); then
@@ -305,43 +318,89 @@ PY
   exit 3
 }
 
-# Node 24 via nvm (system node stays 20 for other tools on this box). nvm lives under /workspace so it survives a
-# box replacement; ~/.nvm is the fallback for older setups.
+# Node 24 for Argus: use nvm when configured (or installed under default tools dir), else accept Node >= 24 on PATH (CindyCloud).
 unset NPM_CONFIG_PREFIX npm_config_prefix
-export NVM_DIR="${PANOPTES_NVM_DIR:-/workspace/_tools/nvm}"
+EXPLICIT_NVM_DIR="${PANOPTES_NVM_DIR:-}"
+export NVM_DIR="${PANOPTES_NVM_DIR:-$HOME/.local/share/panoptes/tools/nvm}"
 [[ -s "$NVM_DIR/nvm.sh" || ! -s "$HOME/.nvm/nvm.sh" ]] || NVM_DIR="$HOME/.nvm"
 NODE_OK=""
 # shellcheck disable=SC1091
-if [[ -s "$NVM_DIR/nvm.sh" ]] && . "$NVM_DIR/nvm.sh" --no-use >/dev/null 2>&1 && nvm use --silent 24 >/dev/null 2>&1 \
-   && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)' 2>/dev/null; then NODE_OK=1; fi
+if [[ -s "$NVM_DIR/nvm.sh" ]]; then
+  if . "$NVM_DIR/nvm.sh" --no-use >/dev/null 2>&1 && nvm use --silent 24 >/dev/null 2>&1 \
+     && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)' 2>/dev/null; then
+    NODE_OK=1
+  fi
+fi
+if [[ -z "$NODE_OK" && -z "$EXPLICIT_NVM_DIR" ]] \
+   && command -v node >/dev/null 2>&1 \
+   && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)' 2>/dev/null; then
+  NODE_OK=1
+fi
 [[ -n "$NODE_OK" ]] || env_failed "Node 24 unavailable after bootstrap (NVM_DIR=$NVM_DIR)" "$@"
 
-[[ -r "$SECRETS" ]] || { echo "missing secrets file $SECRETS" >&2; exit 1; }
-chmod 600 "$SECRETS" 2>/dev/null || true
-# gh/git read access for the target repo comes from GITHUB_TOKEN in the secrets file
-set -a
-# shellcheck source=/dev/null
-. "$SECRETS"
-set +a
-for v in GITHUB_TOKEN QA_LLM_BASE_URL QA_LLM_API_KEY; do
-  [[ -n "${!v:-}" ]] || { echo "missing required variable $v in $SECRETS" >&2; exit 1; }
+# Optional secrets file (when QA_SECRETS_FILE is set or default exists); on CindyCloud secrets are injected by `agent-secret run` into env.
+if [[ -n "$SECRETS" ]]; then
+  [[ -r "$SECRETS" ]] || { echo "missing secrets file $SECRETS" >&2; exit 1; }
+  chmod 600 "$SECRETS" 2>/dev/null || true
+  set -a
+  # shellcheck source=/dev/null
+  . "$SECRETS"
+  set +a
+elif [[ -r "$HOME/.config/mivo-qa/secrets.env" ]]; then
+  SECRETS="$HOME/.config/mivo-qa/secrets.env"
+  chmod 600 "$SECRETS" 2>/dev/null || true
+  set -a
+  # shellcheck source=/dev/null
+  . "$SECRETS"
+  set +a
+fi
+
+# Resolve LLM gateway env aliases (ARGUS_LLM_* / QA_LLM_* / LITELLM_CINDY_BASE_URL)
+QA_LLM_BASE_URL="${QA_LLM_BASE_URL:-${ARGUS_LLM_BASE_URL:-${LITELLM_CINDY_BASE_URL:-}}}"
+QA_LLM_API_KEY="${QA_LLM_API_KEY:-${ARGUS_LLM_API_KEY:-}}"
+export QA_LLM_BASE_URL QA_LLM_API_KEY
+for v in QA_LLM_BASE_URL QA_LLM_API_KEY; do
+  [[ -n "${!v:-}" ]] || { echo "missing required variable $v (set via agent-secret run env or QA_SECRETS_FILE)" >&2; exit 1; }
 done
-# G4 (11-05): App tokens only while gh-app-enabled + gh-app-nightly-enabled exist (no PAT in this process's env or any child's);
-# either flag missing -> GH_TOKEN = GITHUB_TOKEN (PAT) as before. See scripts/gh-app-env.sh.
+
+# GitHub auth: App credentials in env (or legacy flag files) OR GITHUB_TOKEN/GH_TOKEN
+PI_STATE_DIR="${PI_STATE:-$QA_HOME/pi}"
+HAS_GH_APP=""
+if [[ -n "${PRAISE_QA_APP_KEY:-}${GITHUB_PRAISE_QA_APP_KEY:-}${ARGUS_GH_APP_KEY:-}" ]] \
+   || [[ -f "$PI_STATE_DIR/gh-app-enabled" && -f "$PI_STATE_DIR/gh-app-nightly-enabled" ]]; then
+  HAS_GH_APP=1
+fi
+if [[ -z "$HAS_GH_APP" && -z "${GITHUB_TOKEN:-}${GH_TOKEN:-}" ]]; then
+  echo "missing GitHub credentials (set GITHUB_PRAISE_QA_APP_KEY / PRAISE_QA_APP_KEY via agent-secret run or GITHUB_TOKEN)" >&2
+  exit 1
+fi
+
+# Resolve Praise QA App installation tokens (when App env or flag files active); never falls back to PAT on mint failure.
 # shellcheck disable=SC1091
 . "$PANOPTES_DIR/scripts/gh-app-env.sh"
-gh_app_env "$PANOPTES_DIR" "${PI_STATE:-/workspace/mivo-qa/pi}" || { [[ -n "$CATCH_UP" ]] && exit 3; exit 1; }
-# The secrets file cannot switch issue creation on; only the caller's env + flag can.
+gh_app_env "$PANOPTES_DIR" "$PI_STATE_DIR" "$TARGET_REPO" || { [[ -n "$CATCH_UP" ]] && exit 3; exit 1; }
+# Secrets cannot switch issue creation on; only the caller's env + flag can.
 unset ARGUS_ALLOW_ISSUES || true
 [[ -n "$ALLOW_ISSUES" ]] && export ARGUS_ALLOW_ISSUES=1
 
 [[ -f "$PANOPTES_DIR/argus/src/cli.mjs" ]] || { echo "argus code not found under $PANOPTES_DIR/argus" >&2; exit 1; }
 export ARGUS_REPORTS_DIR="$QA_HOME/reports"
-export ARGUS_SECRETS_FILE="$SECRETS"
+[[ -n "$SECRETS" ]] && export ARGUS_SECRETS_FILE="$SECRETS"
 export ARGUS_MINGQA_DIR="${ARGUS_MINGQA_DIR:-$PANOPTES_DIR/ming-qa}"
 export ARGUS_PYTHON="${ARGUS_PYTHON:-$QA_HOME/.venv/bin/python}"
-export ARGUS_LLM_MODEL="${ARGUS_LLM_MODEL:-openai/gpt-6-luna}"
+export ARGUS_LLM_MODEL="${ARGUS_LLM_MODEL:-deepseek/deepseek-flash:discount}"
+export ARGUS_REVIEW_FALLBACK_MODEL="${ARGUS_REVIEW_FALLBACK_MODEL:-xiaomi/mimo-v2.6-pro}"
+export ARGUS_VERIFY_MODEL="${ARGUS_VERIFY_MODEL:-xiaomi/mimo-v2.6-pro}"
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$QA_HOME/cache/ms-playwright}"
+# Make mise binary & data dir visible to runner.mjs (including inside bwrap sandbox)
+MISE_BIN_DEFAULT="${PANOPTES_MISE_BIN:-$HOME/.local/bin/mise}"
+if [[ -x "$MISE_BIN_DEFAULT" ]]; then
+  export PANOPTES_MISE_BIN="$MISE_BIN_DEFAULT"
+  MISE_BIN_DIR="$(dirname "$MISE_BIN_DEFAULT")"
+  case ":$PATH:" in *":$MISE_BIN_DIR:"*) ;; *) PATH="$MISE_BIN_DIR:$PATH"; export PATH ;; esac
+fi
+MISE_DATA_DEFAULT="${MISE_DATA_DIR:-$HOME/.local/share/panoptes/tools/mise/data}"
+[[ -d "$MISE_DATA_DEFAULT" ]] && export MISE_DATA_DIR="$MISE_DATA_DEFAULT"
 # argus itself runs in Shanghai time; test subprocesses get TZ from runner.mjs testTz() (Asia/Shanghai, or an explicit PANOPTES_TEST_TZ), never from this TZ
 export TZ=Asia/Shanghai
 [[ -n "${PANOPTES_TEST_TZ:-}" ]] && export PANOPTES_TEST_TZ
@@ -407,16 +466,15 @@ fi
 # 11-04 P0 (PR-1789 catch-up 401): the App token from the gh_app_env call above was resolved before the slot wait (up to
 # --wait-lock 4h); installation tokens live 1 h, so a run that queued longer started node with an expired GH_TOKEN. Re-resolve it
 # now that the slot is held (ghtoken.py hands out the cached token while > 10 min is left, else mints). Same no-PAT-fallback rule.
-gh_app_env "$PANOPTES_DIR" "${PI_STATE:-/workspace/mivo-qa/pi}" || { echo "gh app token refresh after the slot wait failed" >&2; exit 1; }
+gh_app_env "$PANOPTES_DIR" "$PI_STATE_DIR" "$TARGET_REPO" || { echo "gh app token refresh after the slot wait failed" >&2; exit 1; }
 
 # Per-run temp dir: everything this run (and its node / git / test children) puts under TMPDIR lands in
 # /tmp/argus-run-XXXXXX and is removed on exit (sandboxed runs bind their own dirs explicitly, unaffected).
 RUN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/argus-run-XXXXXX")"
 export TMPDIR="$RUN_TMP"
-# 11-03 (concurrency plan §2.6): on exit, 电脑运维's cleanup hook logs what this run left behind (processes in its group or under
-# RUN_TMP, its temp dirs) to /workspace/box-ops/qa-cleanup.log. Dry run only: QA_HOOK_MODE is forced to dryrun here, never enforce.
+# Optional dry-run exit cleanup hook when PANOPTES_QA_CLEANUP_HOOK is configured.
 # Rollback: touch "$QA_HOME/qa-cleanup-hook-off" (read on every exit).
-QA_CLEANUP_HOOK="${PANOPTES_QA_CLEANUP_HOOK:-/workspace/box-ops/qa-cleanup-hook.sh}"
+QA_CLEANUP_HOOK="${PANOPTES_QA_CLEANUP_HOOK:-}"
 # called from the EXIT trap through eval "$EXTRA_EXIT_CLEANUP"
 # shellcheck disable=SC2329
 qa_cleanup_hook() {
@@ -445,8 +503,11 @@ GATE_PRS=(); prev=""; for a in "$@"; do [[ "$prev" == --pr ]] && GATE_PRS+=("$a"
 DOCS_CHECK=(); (( ${#GATE_PRS[@]} == 1 )) && DOCS_CHECK=(timeout 60 node --disable-warning=ExperimentalWarning src/cli.mjs docs-only --pr "${GATE_PRS[0]}" ${REPO_ARGS[@]+"${REPO_ARGS[@]}"})
 slot_mem_gate ${DOCS_CHECK[@]+"${DOCS_CHECK[@]}"}
 GATE_SWAP_FREE_MB=$(( $(slot_swap_free_kb || echo 0) / 1024 ))
-if [[ "$GATE_LOW_SWAP" == 1 ]]; then   # 10-28 PM: swap free < 4G (or none) -> alert, run by memory only with at most 1 shard
-  msg="ALERT SwapFree $GATE_SWAP_FREE_MB MiB < ${PANOPTES_MIN_SWAP_GB:-4} GiB: running by memory rules only, max 1 shard (needs >= $(slot_shard_mem_mb 1) MiB available)"
+GATE_MIN_SWAP_MB="$(slot_min_swap_mb)"
+if [[ "$GATE_LOW_SWAP" == 1 ]]; then   # swap free below threshold -> alert, run by memory rules only with at most 1 shard
+  swap_limit_label="${PANOPTES_MIN_SWAP_GB:-4} GiB"
+  [[ -n "${PANOPTES_MIN_SWAP_MB:-}" ]] && swap_limit_label="${GATE_MIN_SWAP_MB} MiB"
+  msg="ALERT SwapFree $GATE_SWAP_FREE_MB MiB < $swap_limit_label: running by memory rules only, max 1 shard (needs >= $(slot_shard_mem_mb 1) MiB available)"
   echo "[panoptes] $msg" | tee -a "$LOG" >&2; ctl "run-nightly low swap alert" "\"reason\":\"$msg\"" warn
 fi
 # 10-29: gate_wait_s counts the memory-gate wait of every attempt for a single-PR run (a skipped / failed attempt's 30 min used
@@ -465,8 +526,8 @@ mem_now="MemAvailable $GATE_MEM_MB MiB, SwapFree $(( $(slot_swap_free_kb) / 1024
 case "$GATE_MODE" in
   docs-only) msg="$mem_now: below gate, PR #${GATE_PRS[0]} is docs-only (no tests), not waiting"
     echo "[panoptes] $msg" | tee -a "$LOG" >&2; ctl "run-nightly memory gate skipped (docs-only)" "\"reason\":\"$msg\"" ;;
-  degraded) if [[ "$GATE_LOW_SWAP" == 1 ]]; then why_t="low swap free"; why="$why_t: SwapFree $GATE_SWAP_FREE_MB MiB < $(( ${PANOPTES_MIN_SWAP_GB:-4} * 1024 )) MiB"
-    else why_t="low memory"; why="$why_t: MemAvailable $GATE_MEM_MB MiB < $(slot_shard_mem_mb 2) MiB"; fi
+  degraded) if [[ "$GATE_LOW_SWAP" == 1 ]]; then why_t="low swap free"; why="$why_t: SwapFree $GATE_SWAP_FREE_MB MiB < $GATE_MIN_SWAP_MB MiB"
+    else why_t="low memory"; why="$why_t: MemAvailable $GATE_MEM_MB MiB < ${PANOPTES_MIN_MEM_MB:-$(slot_shard_mem_mb 2)} MiB"; fi
     msg="$mem_now after ${GATE_WAIT_S}s: $why: degraded run with $GATE_SHARDS of $SLOT_NORMAL_SHARDS shards (ARGUS_UNIT_SHARDS=$GATE_SHARDS, ARGUS_MAX_PARALLEL=1)"
     export ARGUS_UNIT_SHARDS="$GATE_SHARDS" ARGUS_MAX_PARALLEL=1
     echo "[panoptes] $msg" | tee -a "$LOG" >&2; ctl "run-nightly $why_t, degraded" "\"reason\":\"$msg\"" ;;

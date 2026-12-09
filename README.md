@@ -41,7 +41,7 @@ panoptes/
 └── secrets.env.example
 ```
 
-Code and data are separate. Everything the pipeline writes lives in **`$QA_HOME`** (default `/workspace/mivo-qa`):
+Code and data are separate. Everything the pipeline writes lives in **`$QA_HOME`** (default `$HOME/mivo-qa-cindy-mivo`, e.g. `/home/ubuntu/mivo-qa-cindy-mivo` on CindyCloud):
 
 | `$QA_HOME/…` | What |
 |---|---|
@@ -55,59 +55,54 @@ Code and data are separate. Everything the pipeline writes lives in **`$QA_HOME`
 | `report/send-feishu-report.mjs` etc. | **symlinks** into `panoptes/report/` (the 09:04 daily job calls this exact path); generated `content-*.json` / `sample-*` stay here |
 | `reports/catch-up/` | catch-up child reports, `run-<ts>.json` results, `state.json` attempt counters |
 
-## Setup / 安装
+## Setup / 安装（CindyCloud）
+
+目标主机为 **CindyCloud**（SSH 别名 `cindy-cloud`，账号 `ubuntu`，Ubuntu 24.04，2 vCPU / 7.5G RAM / 2G Swap），只测新仓 `xindong/cindy-mivo-plugin`；Pi 线（`pi/`）已随旧测试盒退役停止，未迁移到 CindyCloud。
 
 ```sh
-git clone --recurse-submodules https://github.com/PraiseZhu/panoptes.git /workspace/panoptes
-/workspace/panoptes/scripts/bootstrap-box.sh                # everything below except secrets; idempotent
-install -m 600 secrets.env.example /home/box/.config/mivo-qa/secrets.env   # then fill it in
+git clone --recurse-submodules https://github.com/PraiseZhu/panoptes.git ~/panoptes
+~/panoptes/scripts/bootstrap-box.sh --check          # 只读检查缺项（exit 0 全齐 / exit 2 有缺项）
+~/panoptes/scripts/bootstrap-box.sh                  # 幂等补齐依赖与 cron 模板（仅部署期运行）
 ```
 
-`scripts/bootstrap-box.sh` (`--check` only reports) installs whatever is missing: Node 24 via nvm in
-`/workspace/_tools/nvm`, `npm ci` for argus, Playwright Chromium in `$QA_HOME/cache/ms-playwright` plus its system
-libraries, the ming-qa venv `$QA_HOME/.venv`, and via apt (passwordless sudo) Debian `chromium`, `bubblewrap`, `jq`,
-`git`, `util-linux`, `python3-venv`, `cron`, then the `/usr/local/bin/chromium` launcher below and the catch-up timer
-(`/etc/cron.d/panoptes-catch-up`, cron daemon started if not running). Everything that can live under
-`/workspace` does, so a box replacement (which wipes `$HOME` and system packages) only costs the apt part.
-**`run-nightly.sh` runs the check before every run and calls the bootstrap automatically** when something is missing
-(`PANOPTES_BOOTSTRAP=0` disables that); the outcome is in `system_health.bootstrap`, unresolved gaps in
-`qa_tool_failures` (stage `bootstrap`) and `env_problems`, what it fixed in `system_health.bootstrap.self_repaired`. A held
-apt/dpkg lock (e.g. a package install at boot) is waited for and retried, up to `PANOPTES_APT_LOCK_WAIT` s (default
-600). Without Node 24 the wrapper still writes a minimal report
-(`system_health.status: "failed"`, never over an existing file) and exits 3.
+`scripts/bootstrap-box.sh`（所有目录与账号均可通过环境变量覆盖，默认在 `$HOME` 下）按需检查并安装：
+- 系统包（passwordless sudo + apt）：`bubblewrap`、`jq`、`git`、`util-linux`、`python3`、`python3-venv`、`ca-certificates`、`curl`、`cron`，以及 Ubuntu 24.04 的 `/etc/apparmor.d/bwrap`（允许非特权 userns）和 GitHub CLI (`gh`)；
+- `mise`（`$HOME/.local/bin/mise`）与新仓 `mise.toml` 锁定的 **Node 26.3.0**（`$MISE_DATA_DIR`，档案中 `MISE_AUTO_INSTALL=false`）；
+- Argus 运行用 Node >= 24（直接复用主机已有 Node 24，缺失时才装 nvm）、`argus/node_modules`（`npm ci`）、Playwright Chromium 及系统库（`$QA_HOME/cache/ms-playwright`）、`/usr/local/bin/chromium` 包装器、ming-qa Python venv（`$QA_HOME/.venv`）；
+- 三条定时任务（仅在规范检出目录 `$PANOPTES_CANONICAL_DIR` 下安装）：
+  - **补漏（`/etc/cron.d/panoptes-catch-up` ← `scripts/catch-up.cron`）**：每小时 `:07` 检查 `xindong/cindy-mivo-plugin` 昨日与今日已合并 PR，缺失才测；与夜间共用 `$QA_HOME/argus-root/nightly.lock`，严格一次只跑一个测试。
+  - **夜间（`/etc/cron.d/panoptes-nightly` ← `scripts/nightly.cron`）**：每天 **北京时间 02:15** 启动（通过 `TZ=Asia/Shanghai date +%H` 门控，不受主机时区/夏令时影响），**与白天/晚间的 `:99` 桌面手测（约 09:00–23:59 CST）完全错开**，并带 `--burst-cutoff 07:30`。
+  - **自动更新（`/etc/cron.d/panoptes-autodeploy` ← `scripts/autodeploy.cron`）**：每 10 分钟调用 `scripts/auto-deploy.py`，仅在 `main` 有新提交、目标提交 CI 全绿且 `catch-up.lock` / `nightly.lock` 均空闲时 `ff-only` 更新，并用 Praise QA App 写入 `panoptes/deployed` 提交状态。
 
-Memory: the coverage round runs in parallel with the first run only when `MemAvailable` ≥
-`ARGUS_PARALLEL_MIN_FREE_GB` (default 8) and `ARGUS_MAX_PARALLEL` ≠ 1; otherwise it runs after it (`run_mode` per PR).
-Every run, including manual ones, goes through the single-run lock (`--wait-lock` to queue).
+**CindyCloud（2 vCPU / 7.5G RAM / 2G Swap）内存闸门取值**（`PANOPTES_MACHINE=cindy-cloud`，也可按机器单独覆盖）：
 
-Requirements: Linux with **bubblewrap** (`/usr/bin/bwrap`), Node 24 via nvm (`$PANOPTES_NVM_DIR`, default `/workspace/_tools/nvm`, fallback `~/.nvm`),
-`git`, `gh`, Python 3, Debian Chromium (`apt install chromium`) plus the panoptes launcher for Mivo's browser journey:
+| 参数 | CindyCloud 取值 | 说明 |
+|---|---:|---|
+| `PANOPTES_NORMAL_SHARDS` | `1` | 2 核单分片运行，严禁并发多测 |
+| `PANOPTES_MIN_MEM_MB` | `2560` | 正常启动阈值（MiB，`MemAvailable`） |
+| `PANOPTES_DEGRADED_MEM_MB` | `2048` | 最低启动底线（低于此值等待并退出 76） |
+| `PANOPTES_MIN_SWAP_MB` | `512` | 最低可用 Swap（主机总 Swap 2 GiB） |
+| `PANOPTES_ODD_MIN_MEM_MB` / `PANOPTES_ODD_MIN_SWAP_MB` | `2560` / `512` | 单数小时补漏快速跳过阈值 |
+| `PANOPTES_QA_SLOTS` / `PANOPTES_ONMERGE_CONCURRENT` / `ARGUS_MAX_PARALLEL` | `1` / `0` / `1` | 一次只跑一个测试、单分片串行 |
 
-```sh
-sudo install -m 755 scripts/chromium-linux.sh /usr/local/bin/chromium   # profile linux BD2_CHROME points here
-```
+**密钥注入（绝不落明文文件）**：CindyCloud 上不创建 `secrets.env`，也不向 `.npmrc` 写明文令牌；定时任务均通过 `agent-secret run`（经 `m4-pro` 只读通道）将以下密钥直接注入进程环境变量：
+- **GitHub App（Praise QA）**：`GITHUB_PRAISE_QA_APP_ID`、`GITHUB_PRAISE_QA_APP_KEY`（安装 `178486896` 覆盖 `xindong/*`，`164262283` 覆盖 `PraiseZhu/*`）。
+- **模型网关与密钥**：地址用 `LITELLM_CINDY_BASE_URL`，密钥名用 `LITELLM_MIVO_CHANGELOG_API_KEY`（**与合并致谢共用 key**；cron 模板映射为通用环境变量 `QA_LLM_API_KEY` 供代码读取，代码层只认环境变量名）。因两边共用限额，测试严格保持单并发串行（一次只跑一个测试、不拉高并发），并保留现有每日模型调用配额机制（`--quota-pool production`）。
+- **`@xindong` 私有包令牌**：`GITHUB_PACKAGES_READ_TOKEN`，**不注入外层定时任务或 PR 测试步骤**，仅在 `install`（`kind: "setup"`）步骤由 `argus` 调用 `agent-secret run GITHUB_PACKAGES_READ_TOKEN -- <安装依赖命令>` 注入；临时 `packages.npmrc` 只写环境变量占位符 `//npm.pkg.github.com/:_authToken=${GITHUB_PACKAGES_READ_TOKEN}`，不落地明文。
 
-> Why a wrapper: Debian's `/etc/chromium.d/dev-shm` (sourced by `/usr/bin/chromium`) runs `[ $shm_avail -lt … ]` on
-> raw `findmnt` output, which has one line per mount when `/dev/shm` is stacked (inside bubblewrap `--dev /dev`), and
-> prints `/usr/bin/chromium: 9: [: …: unexpected operator`. `scripts/chromium-linux.sh` does what the Debian launcher
-> does (sources `/etc/chromium.d/*`, same flags, execs `/usr/lib/chromium/chromium`) but runs a fixed `/dev/shm`
-> check instead of `dev-shm`. Debian's package files stay untouched. `/usr/local/bin/chromium` is a path Mivo's
-> `browser-layer.mjs` trusts (program `chromium` under `/usr/bin` or `/usr/local/bin`). Without the wrapper, panoptes
-> falls back to `/usr/bin/chromium` (works, but logs the warning).
-
-Secrets (`secrets.env`, mode 0600): `GITHUB_TOKEN`, `QA_LLM_BASE_URL`, `QA_LLM_API_KEY`, optionally
-`ARGUS_TYPESAFE_API_KEY` (Jev triage), `MIVO_FEISHU_APP_ID` / `MIVO_FEISHU_APP_SECRET` (Feishu roster + DMs). See [`secrets.env.example`](secrets.env.example).
+本地调试如需文件形式，可参考 [`secrets.env.example`](secrets.env.example)。
 
 Environment overrides for `run-nightly.sh`:
 
 | Var | Default |
 |---|---|
-| `QA_HOME` | `/workspace/mivo-qa` |
-| `QA_SECRETS_FILE` | `/home/box/.config/mivo-qa/secrets.env` |
+| `QA_HOME` | `$HOME/mivo-qa-cindy-mivo` |
+| `QA_SECRETS_FILE` | _(unset; env via `agent-secret run`, optional fallback `$HOME/.config/mivo-qa/secrets.env`)_ |
 | `PANOPTES_DIR` | directory of `run-nightly.sh` (symlinks resolved) |
+| `PANOPTES_MACHINE` | _(unset; `cindy-cloud` applies 2C/7.5G memory gate & whitelist defaults)_ |
 | `ARGUS_MINGQA_DIR` | `$PANOPTES_DIR/ming-qa` |
 | `ARGUS_PYTHON` | `$QA_HOME/.venv/bin/python` |
-| `ARGUS_LLM_MODEL` | `openai/gpt-6-luna` |
+| `ARGUS_LLM_MODEL` | `deepseek/deepseek-flash:discount` |
 | `PLAYWRIGHT_BROWSERS_PATH` | `$QA_HOME/cache/ms-playwright` |
 
 ## Usage / 用法
@@ -290,8 +285,8 @@ node scripts/send-feishu-dm.mjs --open-id ou_xxx --text-file msg.txt [--dedupe-k
 node scripts/send-feishu-dm.mjs --help
 ```
 
-- **Credentials:** `MIVO_FEISHU_APP_ID` / `MIVO_FEISHU_APP_SECRET` from the environment, else from
-  `$QA_SECRETS_FILE` (default `/home/box/.config/mivo-qa/secrets.env`). Never printed or logged.
+- **Credentials:** `MIVO_FEISHU_APP_ID` / `MIVO_FEISHU_APP_SECRET` from the environment (preferred, via `agent-secret run`),
+  else from `$QA_SECRETS_FILE` (default `$HOME/.config/mivo-qa/secrets.env`). Never printed or logged.
 - **Guardrails:** the open_id must be in `$QA_HOME/author-map.json` (`mivo_authors` or `roster`); entries with
   `notify_via_feishu: false` are refused unless `--allow-owner`.
 - **Idempotency:** with `--dedupe-key`, a key already in `$QA_HOME/feishu-sent.json` is skipped (`skipped: true`);

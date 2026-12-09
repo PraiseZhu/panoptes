@@ -5,8 +5,9 @@ import { readFileSync, existsSync, realpathSync, accessSync, statSync, constants
 import { createSign } from 'node:crypto'
 import { join, basename, delimiter } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { loadSecrets } from './config.mjs'
+import { loadSecrets, normalizePem } from './config.mjs'
 import { APP_DIR } from './paths.mjs'
+import { redact } from './util.mjs'
 
 const GH = process.env.ARGUS_GH_BIN ?? 'gh'
 const RETRY_MS = Number(process.env.ARGUS_GH_RETRY_MS ?? 10_000)
@@ -109,19 +110,49 @@ function gh(args, { input, timeoutMs = 60_000 } = {}) {
 
 // app identity
 
-function appConfig() {
-  const s = loadSecrets()
-  if (!s.ARGUS_GH_APP_ID || !s.ARGUS_GH_APP_INSTALLATION_ID) return null
+export const PRAISE_QA_APP_ID = '5055491'
+export const PRAISE_QA_INSTALLATIONS = Object.freeze({
+  'xindong/cindy-mivo-plugin': '178486896',
+  'xindong/mivo-canvas-plugin': '178486896',
+  'praisezhu/panoptes': '164262283',
+  'praisezhu/pr-qa-agent-deploy': '164262283',
+})
+export const PRAISE_QA_OWNER_INSTALLATIONS = Object.freeze({
+  xindong: '178486896',
+  praisezhu: '164262283',
+})
+
+export function praiseQaInstallationFor(repo) {
+  if (!repo) return null
+  const lower = String(repo).toLowerCase()
+  if (PRAISE_QA_INSTALLATIONS[lower]) return PRAISE_QA_INSTALLATIONS[lower]
+  const owner = lower.split('/')[0]
+  return lower.includes('/') && PRAISE_QA_OWNER_INSTALLATIONS[owner] ? PRAISE_QA_OWNER_INSTALLATIONS[owner] : null
+}
+
+export function appConfig(repo = null, secrets = loadSecrets()) {
+  const s = secrets
+  const hasPraiseQaKey = Boolean(s.PRAISE_QA_APP_KEY || s.GITHUB_PRAISE_QA_APP_KEY)
+  const appId = s.ARGUS_GH_APP_ID || (hasPraiseQaKey ? PRAISE_QA_APP_ID : null)
+  if (!appId) return null
+  const installationId = s.ARGUS_GH_APP_INSTALLATION_ID
+    || (String(appId) === PRAISE_QA_APP_ID ? praiseQaInstallationFor(repo) : null)
+  if (!installationId) return null
+  const privateKey = normalizePem(s.ARGUS_GH_APP_KEY)
+  if (privateKey) {
+    return { appId: String(appId), installationId: String(installationId), slug: s.ARGUS_GH_APP_SLUG || (String(appId) === PRAISE_QA_APP_ID ? PRAISE_QA_APP_SLUG : null), privateKey, keyFile: null }
+  }
   const keyFile = s.ARGUS_GH_APP_KEY_FILE || join(APP_DIR, 'github-app.pem')
   if (!existsSync(keyFile)) return null
-  return { appId: s.ARGUS_GH_APP_ID, installationId: s.ARGUS_GH_APP_INSTALLATION_ID, slug: s.ARGUS_GH_APP_SLUG || null, keyFile }
+  return { appId: String(appId), installationId: String(installationId), slug: s.ARGUS_GH_APP_SLUG || null, privateKey: null, keyFile }
 }
 
 function appJwt(cfg) {
   const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url')
   const now = Math.floor(Date.now() / 1000)
   const unsigned = `${b64({ alg: 'RS256', typ: 'JWT' })}.${b64({ iat: now - 60, exp: now + 540, iss: String(cfg.appId) })}`
-  return `${unsigned}.${createSign('RSA-SHA256').update(unsigned).sign(readFileSync(cfg.keyFile, 'utf8'), 'base64url')}`
+  const pem = cfg.privateKey || readFileSync(cfg.keyFile, 'utf8')
+  return `${unsigned}.${createSign('RSA-SHA256').update(unsigned).sign(pem, 'base64url')}`
 }
 
 async function httpJson(method, url, { token, scheme = 'token', body } = {}) {
@@ -134,19 +165,22 @@ async function httpJson(method, url, { token, scheme = 'token', body } = {}) {
       signal: AbortSignal.timeout(60_000),
     })
   } catch (err) {
-    throw Object.assign(new Error(`GitHub ${method} ${url.replace(API, '')} 网络失败：${err.message}`), { httpStatus: null })
+    throw Object.assign(new Error(`GitHub ${method} ${url.replace(API, '')} 网络失败：${redact(err.message)}`), { httpStatus: null })
   }
   const text = await resp.text()
-  if (!resp.ok) throw Object.assign(new Error(`GitHub ${method} ${url.replace(API, '')} 返回 ${resp.status}：${text.slice(0, 300)}`), { httpStatus: resp.status })
+  if (!resp.ok) throw Object.assign(new Error(`GitHub ${method} ${url.replace(API, '')} 返回 ${resp.status}：${redact(text.slice(0, 300))}`), { httpStatus: resp.status })
   return text.trim() ? JSON.parse(text) : null
 }
 
-// 安装令牌 1 小时有效：提前 5 分钟换新；同时记下 App 能访问的仓
-let appState = null
-async function appSession() {
-  const cfg = appConfig()
+// 安装令牌 1 小时有效：提前 5 分钟换新；按 appId:installationId 分别缓存，同时记下 App 能访问的仓
+const appStates = new Map()
+export function resetAppSession() { appStates.clear() }
+async function appSession(repo = null) {
+  const cfg = appConfig(repo)
   if (!cfg) return null
-  if (appState && appState.expiresAt - Date.now() > 5 * 60_000) return appState
+  const cacheKey = `${cfg.appId}:${cfg.installationId}`
+  const cached = appStates.get(cacheKey)
+  if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached
   const tok = await httpJson('POST', `${API}/app/installations/${cfg.installationId}/access_tokens`, { token: appJwt(cfg), scheme: 'Bearer' })
   const repos = new Set()
   for (let page = 1; page <= 10; page++) {
@@ -156,15 +190,16 @@ async function appSession() {
   }
   let slug = cfg.slug
   if (!slug) slug = (await httpJson('GET', `${API}/app`, { token: appJwt(cfg), scheme: 'Bearer' })).slug
-  appState = { token: tok.token, expiresAt: Date.parse(tok.expires_at), repos, botLogin: `${slug}[bot]` }
-  return appState
+  const state = { token: tok.token, expiresAt: Date.parse(tok.expires_at), repos, botLogin: `${slug}[bot]` }
+  appStates.set(cacheKey, state)
+  return state
 }
 
 const repoOf = (path) => /^repos\/([^/]+\/[^/?]+)/.exec(path)?.[1]?.toLowerCase() ?? null
 
 // 这个仓由谁访问：App 覆盖的返回 App 会话，否则 null（走 gh）
 export async function appFor(repo) {
-  const s = await appSession()
+  const s = await appSession(repo)
   return s && repo && s.repos.has(repo.toLowerCase()) ? s : null
 }
 

@@ -1050,8 +1050,9 @@ async function gitCodeState({ repo, number, sha, heads = [] }) {
 // 额度（ai-verify）、模型、git 任何一环不行都是「没核实」→ 待核实，不发作者。结果按提交 + 问题缓存，重跑结论一致
 // 2026-10-26（Praise）：AI 单独报的 P1 只有两种情况才发作者 —— ① 复现测试在被测 head 上失败（本次运行里重跑仍失败的 AI 补测，
 // 测的正是这条问题所在的文件），或 ② Opus 整仓复核判证实。两样都没有 → 待核实（pending_verification），不发作者。
-// 复核模型默认 Opus（VERIFY_MODEL；ARGUS_VERIFY_MODEL 覆盖），不再沿用审查模型自己复核自己
-export const VERIFY_MODEL = 'anthropic/claude-opus-5-5'
+// 复核模型默认走 CindyCloud 白名单模型（VERIFY_MODEL；ARGUS_VERIFY_MODEL 覆盖），不再沿用审查模型自己复核自己，也不默认请求 Claude
+export const VERIFY_MODEL = 'xiaomi/mimo-v2.6-pro'
+export const resolveVerifyModel = (env = process.env) => env?.ARGUS_VERIFY_MODEL || VERIFY_MODEL
 export function reproOnHead(out, finding, sha) {
   const t = (out?.ai_tests?.tests ?? []).find((x) => x.result === 'fails-on-current' && !x.invalid && x.validation?.status !== 'invalid' && x.validation?.status !== 'blocked' && x.reproduced === true && finding?.file && (x.mutation_file === finding.file || x.file === finding.file))
   return t ? { status: 'failed-on-head', test_id: t.id, test_file: t.file, purpose: t.purpose ?? null, tested_sha: sha ?? null, log_tail: t.log_tail ?? null } : null
@@ -1061,7 +1062,7 @@ export async function verifyReviewP1s({ entries, out, repo, pr, sha, profile, se
   let std
   try { std = loadSeverityStandard() } catch (err) { for (const e of entries) out.pending_verification.push(toPending('review-p1-unconfirmed', e, { reason: `not verified: ${err.message}`, reasonZh: '没核实：统一分级读不到' })); return }
   const reader = deps.reader ?? repoReaderFor(mirrorPath(repo), sha)
-  const model = process.env.ARGUS_VERIFY_MODEL ?? VERIFY_MODEL
+  const model = resolveVerifyModel()
   const context = { pr: { number, title: pr.title, body: pr.body, merged_at: pr.merged_at, state: pr.state }, intent: profile.intentZh, handoff: handoffRaw, rulingsText }
   const ctxHash = createHash('sha256').update(JSON.stringify({ body: pr.body ?? '', handoff: handoffRaw ?? null, rulingsText })).digest('hex')
   let n = 0

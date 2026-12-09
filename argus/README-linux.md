@@ -1,35 +1,32 @@
 # Mivo QA nightly on Linux (project-argus + ming-qa)
 
-> **panoptes note:** these are the original Linux-port notes from `/workspace/mivo-qa/project-argus`. In panoptes the
-> code lives in `argus/`, ming-qa is the `ming-qa/` submodule, and the entrypoint is the top-level `run-nightly.sh`.
-> See the top-level [README](../README.md) for the current layout.
+> **panoptes note:** In panoptes the code lives in `argus/`, ming-qa is the `ming-qa/` submodule, and the
+> entrypoint is the top-level `run-nightly.sh`. See the top-level [README](../README.md) for current CindyCloud setup.
 
-Deployed on the Grok Bot box under `/workspace/mivo-qa`. This is the Linux port of Argus, used as a
-nightly QA pipeline for `xindong/mivo-canvas-plugin`. It never writes to GitHub unless issue creation
-is explicitly enabled (see below).
+Deployed on **CindyCloud** (`cindy-cloud`, user `ubuntu`, Ubuntu 24.04) under `$QA_HOME` (default `$HOME/mivo-qa-cindy-mivo`).
+Tests `xindong/cindy-mivo-plugin`. It never writes to GitHub unless issue creation is explicitly enabled (see below).
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `/workspace/mivo-qa/run-nightly.sh` | single entrypoint (cron / scheduler calls this) |
-| `/workspace/mivo-qa/project-argus` | this repo (Linux changes are local, uncommitted) |
-| `/workspace/mivo-qa/ming-qa` | symlink → `/workspace/ming-qa` (mingdui/ming-qa @ origin/main) |
-| `/workspace/mivo-qa/argus-root` | `ARGUS_ROOT`: `app/` (sqlite, evidence), `cache/` (git mirrors, npm cache, run dirs), `logs/` |
-| `/workspace/mivo-qa/reports/YYYY-MM-DD.json` | nightly report |
-| `/workspace/mivo-qa/cache/ms-playwright` | Playwright browsers (`PLAYWRIGHT_BROWSERS_PATH`) |
-| `/workspace/mivo-qa/.venv` | Python venv for ming-qa (`pytest` for its own tests; runtime is stdlib only) |
-| `/home/box/.config/mivo-qa/secrets.env` | `GITHUB_TOKEN`, `QA_LLM_BASE_URL`, `QA_LLM_API_KEY` (0600, never copied) |
+| `$PANOPTES_DIR/run-nightly.sh` | single entrypoint (cron / scheduler calls this) |
+| `$PANOPTES_DIR/argus` | Argus runner and nightly pipeline |
+| `$PANOPTES_DIR/ming-qa` | ming-qa submodule (`mingdui/ming-qa`) |
+| `$QA_HOME/argus-root` | `ARGUS_ROOT`: `app/` (sqlite, evidence), `cache/` (git mirrors, npm cache, run dirs), `logs/` |
+| `$QA_HOME/reports/YYYY-MM-DD.json` | nightly report |
+| `$QA_HOME/cache/ms-playwright` | Playwright browsers (`PLAYWRIGHT_BROWSERS_PATH`) |
+| `$QA_HOME/.venv` | Python venv for ming-qa (`pytest` for its own tests; runtime is stdlib only) |
+| `agent-secret run` (env) | `GITHUB_PRAISE_QA_APP_ID`, `GITHUB_PRAISE_QA_APP_KEY`, `LITELLM_CINDY_BASE_URL`, `LITELLM_MIVO_CHANGELOG_API_KEY`（与合并致谢共用 key，经模板映射到 `QA_LLM_API_KEY`，串行并保留每日配额）；`GITHUB_PACKAGES_READ_TOKEN` 仅在 `setup` 安装步骤按步注入（不注入外层与测试步骤，不落盘） |
 
-Runtime: Node 24 via nvm (`/workspace/_tools/nvm`, installed by `scripts/bootstrap-box.sh`; the box's system Node 20 is left alone), bubblewrap 0.12,
-Debian Chromium 154 (`/usr/bin/chromium`), Playwright (headless Chromium), Python 3.13.
+Runtime: host Node 24 for Argus, `mise` + Node 26.3.0 for `xindong/cindy-mivo-plugin`, bubblewrap (`bwrap`), Playwright Chromium, Python 3.
 
 ## Usage
 
 ```
-/workspace/mivo-qa/run-nightly.sh [--date YYYY-MM-DD] [--pr N ...] [--limit N]
-                                  [--no-review] [--skip-step ID ...]
-                                  [--no-issues | --create-issues]
+~/panoptes/run-nightly.sh --repo xindong/cindy-mivo-plugin [--date YYYY-MM-DD] [--pr N ...] [--limit N]
+                          [--no-review] [--skip-step ID ...]
+                          [--no-issues | --create-issues]
 ```
 
 * `--date` — Asia/Shanghai calendar day; default = yesterday in Shanghai.
@@ -37,7 +34,7 @@ Debian Chromium 154 (`/usr/bin/chromium`), Playwright (headless Chromium), Pytho
   during that day (`updated_at` inside the day; if it was updated again later, the issue timeline
   is checked for an event inside the day).
 * `--out PATH` writes the report to PATH instead of `reports/YYYY-MM-DD.json` (a daily-report filename
-  in `reports/` is refused). On-merge trigger: `run-nightly.sh --pr N --out /workspace/mivo-qa/reports/merged/PR-N.json --wait-lock`.
+  in `reports/` is refused). On-merge trigger: `run-nightly.sh --pr N --out $QA_HOME/reports/merged/PR-N.json --wait-lock`.
 * Reuse: for a merged PR, if `reports/merged/PR-N.json` exists with `tested_sha` equal to the PR's merge commit
   (and a completed verdict), the nightly run does not re-test it; the PR entry is copied into the daily report with
   `reused: true` / `reused_from`, and `summary.reused_from_on_merge` lists them. `--no-reuse` forces re-testing.
@@ -55,8 +52,8 @@ Debian Chromium 154 (`/usr/bin/chromium`), Playwright (headless Chromium), Pytho
   (`schema: mivo-qa-finding/v1`, fingerprint, pr, check, dimension, severity, status, evidence,
   evidence_dir, report file) for the downstream lifeline/doctor.mjs ingest. Not exercised during deployment.
 
-Suggested schedule (Shanghai 03:00 = 12:00 PT the previous day, PDT):
-`0 19 * * * /workspace/mivo-qa/run-nightly.sh >> /workspace/mivo-qa/argus-root/logs/cron.log 2>&1` (UTC crontab).
+Suggested schedule (installed by `scripts/bootstrap-box.sh` from `scripts/nightly.cron`, gated at 02:15 Asia/Shanghai to stay clear of daytime `:99` desktop handtests):
+`15 * * * * ubuntu [ "$(TZ=Asia/Shanghai date +\%H)" = "02" ] && ... ~/panoptes/run-nightly.sh --repo xindong/cindy-mivo-plugin ...`
 
 ## Per-PR pipeline
 
@@ -69,7 +66,7 @@ Suggested schedule (Shanghai 03:00 = 12:00 PT the previous day, PDT):
    (merged: first parent of the merge commit; open: merge-base with the target branch) →
    latest main for merged PRs. Each failing test/check gets a status:
    `introduced | pre-existing | flaky | fixed-later | unverified | timeout | setup-failed`.
-5. ming-qa code review (white-box): `openai/gpt-6-luna` reviews the diff using ming-qa's
+5. ming-qa code review (white-box): `deepseek/deepseek-flash:discount` (configurable via `ARGUS_LLM_MODEL`) reviews the diff using ming-qa's
    `qa-code-reviewer` focus list; output is written in ming-qa's `code-review.json` schema and
    validated with ming-qa's own gate `qa_agent.py assert-code-review`.
 6. Argus' plain-language PR summary (same model).
