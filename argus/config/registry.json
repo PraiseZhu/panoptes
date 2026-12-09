@@ -13,6 +13,11 @@
       "profile": "mivo-canvas-plugin"
     },
     {
+      "repo": "xindong/cindy-mivo-plugin",
+      "displayName": "Mivo 插件（新仓）",
+      "profile": "cindy-mivo-plugin"
+    },
+    {
       "repo": "PraiseZhu/project-akb2",
       "displayName": "AKB2 知识库",
       "profile": "project-akb2"

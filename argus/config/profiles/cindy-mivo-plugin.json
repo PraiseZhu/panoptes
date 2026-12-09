@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "intentZh": "Mivo Cindy 插件：Canvas 画布、Panel 资产与生图面板、共享服务和统一插件包。合并后复跑新仓已有的单测、边界检查及构建，不代替 Cindy 实机验证。",
+  "sourceOfSteps": "对齐 xindong/cindy-mivo-plugin 的 .github/workflows/checks.yml 与 mise.toml（Node 26.3.0）。安装依赖前需要测试盒预备 mise、Node 和 GitHub Packages 只读凭证。",
+  "env": {
+    "MISE_AUTO_INSTALL": "false",
+    "MISE_TRUSTED_CONFIG_PATHS": "${SRC}/mise.toml"
+  },
+  "steps": [
+    { "id": "install", "nameZh": "安装画布依赖", "kind": "setup", "cmd": ["mise", "run", "install:canvas"], "timeoutMin": 15 },
+    { "id": "canvas-unit", "nameZh": "画布单测", "kind": "product", "cmd": ["mise", "run", "test:canvas"], "timeoutMin": 25 },
+    { "id": "panel-unit", "nameZh": "面板单测", "kind": "product", "cmd": ["mise", "run", "test:panel"], "timeoutMin": 10 },
+    { "id": "shared-unit", "nameZh": "共享服务单测", "kind": "product", "cmd": ["mise", "run", "test:shared"], "timeoutMin": 10 },
+    { "id": "verify-canvas", "nameZh": "画布约束检查", "kind": "quality", "cmd": ["mise", "run", "verify:canvas"], "timeoutMin": 10 },
+    { "id": "test-ci", "nameZh": "协作规则单测", "kind": "quality", "cmd": ["mise", "run", "test:ci"], "timeoutMin": 10 },
+    { "id": "check-boundaries", "nameZh": "归属与导入边界检查", "kind": "quality", "cmd": ["mise", "run", "check:boundaries"], "timeoutMin": 10 },
+    { "id": "build-canvas", "nameZh": "构建画布与宿主测试夹具", "kind": "product", "cmd": ["mise", "run", "build:canvas"], "timeoutMin": 20 },
+    { "id": "build-plugin", "nameZh": "构建统一插件包", "kind": "product", "cmd": ["mise", "run", "build:plugin"], "timeoutMin": 20 }
+  ]
+}
