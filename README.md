@@ -85,6 +85,11 @@ git clone --recurse-submodules https://github.com/PraiseZhu/panoptes.git ~/panop
 | `PANOPTES_ODD_MIN_MEM_MB` / `PANOPTES_ODD_MIN_SWAP_MB` | `2560` / `512` | 单数小时补漏快速跳过阈值 |
 | `PANOPTES_QA_SLOTS` / `PANOPTES_ONMERGE_CONCURRENT` / `ARGUS_MAX_PARALLEL` | `1` / `0` / `1` | 一次只跑一个测试、单分片串行 |
 
+**新仓画布单测与代码审查（PraiseZhu/panoptes#341，2026-12-09 在 CindyCloud 实测后定）**：
+- **画布单测时限 40 分钟，不分片**：放开超时实测新仓 #75 合并提交的 `mise run test:canvas` 用时 24 分 42 秒（exit 0，1158 个测试文件，峰值内存 1.1 GB，只用满 1 个核）；原 25 分钟时限加上沙箱开销必然超时。单个 PR 白盒总耗时上限按 **60 分钟**看（画布单测一次通过时；失败时按原规则再重跑一次、跑一次合并前版本）。
+- **没碰画布的 PR 不跑画布单测**：档案里画布单测的 `skipWhenOnlyChanged` 列了画布单测不导入、不读取的文件（画布模块以外的测试文件和 Markdown）；PR 的全部改动都在其中时（例如新仓 #84 只改 `modules/shared` 下一个测试文件）这一步记「不适用」（`skipped_steps`），不跑、不算部分验证。画布测试会读 `modules/canvas` 里的 `.md` 和仓库里的 schema、plugin、app 文件，这些不在清单里。
+- **代码审查输出上限 64000**（`ARGUS_REVIEW_MAX_TOKENS` 可改）：白名单国产模型不接受推理强度参数，16000 的上限会被推理全部用完、正文为空；实测 #75 的审查 DeepSeek Flash 用了约 3 万 token。两个模型都没给结论时报告写「审查无结论」（`code_review.conclusion: "none"`），PR 最多判「部分验证」。
+
 **密钥注入（绝不落明文文件）**：CindyCloud 上不创建 `secrets.env`，也不向 `.npmrc` 写明文令牌；定时任务均通过 `agent-secret run`（经 `m4-pro` 只读通道）将以下密钥直接注入进程环境变量：
 - **GitHub App（Praise QA）**：`GITHUB_PRAISE_QA_APP_ID`、`GITHUB_PRAISE_QA_APP_KEY`（安装 `178486896` 覆盖 `xindong/*`，`164262283` 覆盖 `PraiseZhu/*`）。
 - **模型网关与密钥**：地址用 `LITELLM_CINDY_BASE_URL`，密钥名用 `LITELLM_MIVO_CHANGELOG_API_KEY`（**与合并致谢共用 key**；cron 模板映射为通用环境变量 `QA_LLM_API_KEY` 供代码读取，代码层只认环境变量名）。因两边共用限额，测试严格保持单并发串行（一次只跑一个测试、不拉高并发），并保留现有每日模型调用配额机制（`--quota-pool production`）。
@@ -103,6 +108,7 @@ Environment overrides for `run-nightly.sh`:
 | `ARGUS_MINGQA_DIR` | `$PANOPTES_DIR/ming-qa` |
 | `ARGUS_PYTHON` | `$QA_HOME/.venv/bin/python` |
 | `ARGUS_LLM_MODEL` | `deepseek/deepseek-flash:discount` |
+| `ARGUS_REVIEW_MAX_TOKENS` | `64000` (code-review `max_completion_tokens`; other model calls keep 16000) |
 | `PLAYWRIGHT_BROWSERS_PATH` | `$QA_HOME/cache/ms-playwright` |
 
 ## Usage / 用法

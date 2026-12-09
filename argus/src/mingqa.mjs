@@ -112,9 +112,20 @@ let samplingSupported = true
 // 整体（含请求、等待、重试）最多 maxMs（默认 20 分钟），设了 PR 时间预算（--pr-timeout / --deadline）取较紧的；
 // 每次重试前按 now() 看还剩多少，不够就返回最后一次的失败；单次请求超时也缩到剩余时间
 export const REVIEW_MAX_MS = 20 * 60_000
+// chat 默认的输出上限（复核会话等其他调用方沿用）
+export const CHAT_MAX_COMPLETION_TOKENS = 16_000
+// 代码审查的输出上限（PraiseZhu/panoptes#341）。CindyCloud 白名单里的国产模型不接受 reasoning_effort（reasoningEffortFor 不发；
+// 2026-12-09 实测发 low 网关照收但不生效），推理长度只能靠上限兜住：新仓 PR #75 的审查请求（约 1.8 万输入 token）在 16000 上限下
+// deepseek/deepseek-flash:discount 与 xiaomi/mimo-v2.6-pro 都把 16000 全用在推理上、正文 0 字（finish_reason=length）；
+// 48000 上限下两者都回完整 JSON（deepseek 用了 30520，其中推理 28779，161 s；mimo 用了 19704）。取 64000 给更大的 PR 留一倍余量，
+// 按实测约 190 token/s 最长约 6 分钟，仍在单次请求 8 分钟内；网关对两个模型都接受到 131072。ARGUS_REVIEW_MAX_TOKENS 可改
+export const reviewMaxCompletionTokens = (env = process.env) => {
+  const n = Math.floor(Number(env.ARGUS_REVIEW_MAX_TOKENS))
+  return Number.isFinite(n) && n > 0 ? n : 64_000
+}
 // select(parsed)：调用方从 parseModelJson 的结果里挑要用的对象，返回 { json, loose, all } 或 null（null = 按「不是 JSON」处理，照常重试）。
 // 不传就用 parseModelJson 的结果（复核会话：多个对象都要，见 review-verify.mjs）
-export async function chat({ secrets, messages, effort = 'high', model = resolveLlmModel(), timeoutMs = 8 * 60_000, attempts = 2, netAttempts = 3, fetchImpl = fetch, netRetryDelayMs = 2000, sleep = realSleep, now = Date.now, maxMs = REVIEW_MAX_MS, select = null, schema = null }) {
+export async function chat({ secrets, messages, effort = 'high', model = resolveLlmModel(), timeoutMs = 8 * 60_000, attempts = 2, netAttempts = 3, fetchImpl = fetch, netRetryDelayMs = 2000, sleep = realSleep, now = Date.now, maxMs = REVIEW_MAX_MS, select = null, schema = null, maxCompletionTokens = CHAT_MAX_COMPLETION_TOKENS }) {
   const responseFormat = responseFormatFor(model, schema)
   let effectiveEffort = reasoningEffortFor(model, effort)
   // 输入里没有 json 网关必回 400：发之前就拦下，不进重试
@@ -130,7 +141,7 @@ export async function chat({ secrets, messages, effort = 'high', model = resolve
       const resp = await fetchRetryingNetwork(fetchImpl, toChatCompletionsUrl(secrets.ARGUS_LLM_BASE_URL), () => ({
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${secrets.ARGUS_LLM_API_KEY}` },
-        body: jsonObjectBody({ model, ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}), response_format: responseFormat, max_completion_tokens: 16_000, messages, ...(samplingSupported ? REVIEW_SAMPLING : {}) }),
+        body: jsonObjectBody({ model, ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}), response_format: responseFormat, max_completion_tokens: maxCompletionTokens, messages, ...(samplingSupported ? REVIEW_SAMPLING : {}) }),
         signal: AbortSignal.timeout(Math.max(1, Math.floor(Math.min(Number(timeoutMs) || 1, budgetLeftMs(deadline, now))))),
       }), { delayMs: netRetryDelayMs, sleep, deadline, now })
       // 回包读不出来（网关 200 但 body 不是 JSON，或根本没有 choices）单独算一类：这时候模型可能根本没被调到，
@@ -355,6 +366,17 @@ export function checkSummary(results, failedChecks = [], { off = qaMisattribOff(
   return lines.join('\n')
 }
 
+// 审查没拿到结论（模型回空、回的不是可用 JSON、网关或网络出错）时报告里的说明：写明「审查无结论」，不能读成审查通过
+export function noConclusionZh(error) {
+  const k = error?.kind
+  const why = k === 'empty' ? `审查模型没有返回内容${error.finish_reason === 'length' ? '（推理用完了输出上限）' : ''}`
+    : k === 'bad_json' ? '审查模型返回的不是可用的结论 JSON'
+      : k === 'network' ? '连不上审查模型'
+        : k === 'http' ? `审查模型网关报错（HTTP ${error.status ?? '?'}）`
+          : '审查模型调用失败'
+  return `审查无结论：${why}，这个 PR 还没审，不能当成审查通过`
+}
+
 export async function codeReview({ secrets, pr, files, results, failedChecks = [], profile, outDir, cacheKey = null, cached = null, prior = null, verdictOf = null, source = {}, reference = null, deps = {}, log = (m) => console.error(m) }) {
   mkdirSync(outDir, { recursive: true })
   if (cached) return withLoose(await finishReview({ outDir, doc: cached.doc, model: cached.model, tokens: 0, ms: 0, sampling: cached.sampling ?? null, reused: true, reusedFrom: { key: cached.key.slice(0, 16), stored_at: cached.stored_at, ...(cached.source ?? {}), original_tokens: cached.tokens ?? null } }), cached.json_loose)
@@ -379,7 +401,8 @@ export async function codeReview({ secrets, pr, files, results, failedChecks = [
   const messages = [{ role: 'system', content: reviewSystemPrompt(std) }, { role: 'user', content: user }]
   const callChat = deps.chat ?? chat
   const primary = deps.model ?? resolveLlmModel()
-  let res = await callChat({ secrets, effort: REVIEW_EFFORT, model: primary, messages, select: pickReviewJson })
+  const maxCompletionTokens = reviewMaxCompletionTokens()
+  let res = await callChat({ secrets, effort: REVIEW_EFFORT, model: primary, messages, select: pickReviewJson, maxCompletionTokens })
   let fallback = null
   // 主审查模型回空 / 非 JSON → 换 REVIEW_FALLBACK_MODEL 再试一次（只一次）；备用也不行就把原始错误按原样返回。
   // chat 自 10-30 起把「模型回空」单独标成 kind=empty（mingqa-review-empty-content.test.mjs 钉住的），回空必须和 bad_json 走同一条兜底
@@ -387,12 +410,12 @@ export async function codeReview({ secrets, pr, files, results, failedChecks = [
   if (!res.ok && retryable && primary !== REVIEW_FALLBACK_MODEL) {
     fallback = { from: primary, to: REVIEW_FALLBACK_MODEL, reason: res.error.message ?? res.error.kind }
     log(`[panoptes] PR #${pr.number} code review: ${primary} returned ${res.error.kind} (${fallback.reason}); retrying once with ${REVIEW_FALLBACK_MODEL}`)
-    const fb = await callChat({ secrets, effort: REVIEW_EFFORT, model: REVIEW_FALLBACK_MODEL, messages, select: pickReviewJson })
+    const fb = await callChat({ secrets, effort: REVIEW_EFFORT, model: REVIEW_FALLBACK_MODEL, messages, select: pickReviewJson, maxCompletionTokens })
     fallback.ok = Boolean(fb.ok)
     if (fb.ok) res = fb
     else { fallback.error = fb.error ?? null; log(`[panoptes] PR #${pr.number} code review: fallback ${REVIEW_FALLBACK_MODEL} also failed (${fb.error?.kind ?? ''})`) }
   }
-  if (!res.ok) return { status: 'error', error: fallback ? { ...res.error, fallback } : res.error, ...(fallback ? { fallback } : {}) }
+  if (!res.ok) return { status: 'error', conclusion: 'none', display_zh: noConclusionZh(res.error), max_completion_tokens: maxCompletionTokens, error: fallback ? { ...res.error, fallback } : res.error, ...(fallback ? { fallback } : {}) }
   const withFb = (o) => (fallback ? { ...o, fallback } : o)
   const doc = toCodeReviewDoc(res.json, files, { standardVersion: std.version })
   if (prior && verdictOf) {

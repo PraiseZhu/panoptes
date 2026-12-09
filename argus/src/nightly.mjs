@@ -11,7 +11,7 @@ import { execFileSync } from 'node:child_process'
 import { loadRegistry, loadSecrets, matchesSkipBase, DEFAULT_SKIP_BASE_BRANCHES } from './config.mjs'
 import { openDb } from './db.mjs'
 import { listNightlyPrs, getPull, getCommit, getBranchHead, listPullFiles, addFullText, getHandoff, shanghaiDayWindow, findIssuesByMarkerLabel, createIssue, commentIssue, reopenIssue, findCommentByMarker, listPullReviewComments, listPullCommits, listTeamMembers } from './github.mjs'
-import { classifyChange, highRiskFiles, withoutHandoff, isTestPath } from './classify.mjs'
+import { classifyChange, highRiskFiles, withoutHandoff, isTestPath, globToRegExp } from './classify.mjs'
 import { parseHandoff, splitHandoffCases, toHandoffReport, settleHandoff } from './handoff.mjs'
 import { executeOnSha, ensureMirror, mergeBase, sandboxMode, janitor, mirrorPath, currentUmask, INHERITED_UMASK, PINNED_UMASK, fmtUmask, isVersionMissingError } from './runner.mjs'
 import { decideOutcome, failedIds, setupFailed, failureKeys, compareKey, decideFinding, findingEligibility, completeRun } from './decide.mjs'
@@ -345,6 +345,7 @@ export async function processPr({ repo, project, number, discovery, secrets, db,
   if (origFailed.stepIds.length) out.forced_steps = origFailed
   const plan = toStepPlan({ profile: baseProfile, riskClass, triage, files, forceStepIds: origFailed.stepIds })
   for (const sk of plan.skipped) sk.reason ??= 'triage: change does not touch what this optional step covers'
+  applyChangeScope(plan, baseProfile, { files: allFiles, totalFiles: pr.changed_files, forceStepIds: origFailed.stepIds })
   if (opts.skipSteps?.length) {
     for (const id of plan.stepIds.filter((x) => opts.skipSteps.includes(x))) {
       const st = baseProfile.steps.find((x) => x.id === id)
@@ -948,6 +949,28 @@ export function coverageTotalsFrom(dims) {
   }
 }
 
+// 改动范围（步骤的 skipWhenOnlyChanged = { paths, reasonZh }）：这个 PR 改到的文件（含改名前的旧路径）全都落在 paths 里时，
+// 这一步对这次改动不适用 —— 从计划里拿掉，记进 skipped_steps，不进 checks、不参与判定（和 appliesIf 的「不适用」同一类）。
+// paths 只列确定碰不到这一步的文件，没列到的一律照跑。以下情况不跳过：文件列表为空，或不全（GitHub 最多给 3000 个，
+// pr.changed_files 比拿到的多）；修复 PR 必须复跑的原失败步骤（forceStepIds）。直接改 plan，返回被跳过的步骤 id
+export function applyChangeScope(plan, profile, { files = [], totalFiles = null, forceStepIds = [] } = {}) {
+  const paths = [...new Set(files.flatMap((f) => [f.filename, f.previous_filename]).filter(Boolean))]
+  if (!paths.length || (Number.isFinite(totalFiles) && totalFiles > files.length)) return []
+  const forced = new Set(forceStepIds)
+  const dropped = []
+  for (const id of plan.stepIds) {
+    const step = profile.steps.find((x) => x.id === id)
+    const globs = step?.skipWhenOnlyChanged?.paths ?? []
+    if (!globs.length || step.kind === 'setup' || forced.has(id)) continue
+    const res = globs.map(globToRegExp)
+    if (!paths.every((p) => res.some((re) => re.test(p)))) continue
+    dropped.push(id)
+    plan.skipped.push({ id, nameZh: step.nameZh, reason: `not applicable to this change: every changed file matches skipWhenOnlyChanged (${paths.length} files)`, reasonZh: step.skipWhenOnlyChanged.reasonZh ?? '这次改动碰不到这一步测的内容' })
+  }
+  plan.stepIds = plan.stepIds.filter((id) => !dropped.includes(id))
+  return dropped
+}
+
 // skipped_steps：每个步骤只出现一次。第一个理由最具体（not applicable / triage / --skip-step 先于「没跑到」记录），后面的同 id 条目丢弃
 export function dedupeSkippedSteps(list) {
   const seen = new Set()
@@ -1136,7 +1159,8 @@ export async function runCodeReview({ out, repo, pr, files, prDiff, sha, baseSha
     if (cr.error?.kind === 'severity-standard') health.qa_tool_failures.push({ pr: number, stage: 'code-review', message: cr.error.message })
     else health.llm_errors.push({ pr: number, stage: 'code-review', model: LLM_MODEL, ...cr.error })
     // ran: false = the review itself did not complete (model/gateway error, or the severity pin failed); status carries the failure kind
-    out.code_review = { status: cr.status, ran: false, error: cr.error, ...(cr.fallback ? { fallback: cr.fallback } : {}) }
+    // conclusion 'none' + display_zh：模型回空 / 非 JSON / 网关出错 = 审查无结论（#341），verdictOf 不会因此给 clean
+    out.code_review = { status: cr.status, ran: false, ...(cr.conclusion ? { conclusion: cr.conclusion, display_zh: cr.display_zh, max_completion_tokens: cr.max_completion_tokens } : {}), error: cr.error, ...(cr.fallback ? { fallback: cr.fallback } : {}) }
     return
   }
   if (cr.gateError) health.qa_tool_failures.push({ pr: number, stage: 'ming-qa assert-code-review', message: cr.gateError.message })
@@ -1353,6 +1377,8 @@ export function verdictOf(pr) {
   if ((pr.dimensions_missing ?? []).length) return 'partially-verified'
   // 代码审查因每日额度用尽没做：不能说 clean
   if (pr.code_review?.status === 'capped') return 'partially-verified'
+  // 代码审查没拿到结论（审查无结论，#341）：和额度用尽同理（REPORT-STYLE「代码审查调用失败」），不能说 clean
+  if (pr.code_review?.conclusion === 'none') return 'partially-verified'
   return 'clean'
 }
 
