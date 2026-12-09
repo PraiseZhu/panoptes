@@ -10,7 +10,11 @@
     { "id": "install", "nameZh": "安装画布依赖", "kind": "setup", "npmPackagesTokenEnv": "GITHUB_PACKAGES_READ_TOKEN", "cmd": ["mise", "run", "install:canvas"], "timeoutMin": 15 },
     { "id": "design-system-unit", "nameZh": "设计系统单测", "kind": "product", "cmd": ["mise", "run", "test:design-system"], "timeoutMin": 10 },
     { "id": "verify-design-system", "nameZh": "设计系统约束检查", "kind": "quality", "cmd": ["mise", "run", "verify:design-system"], "timeoutMin": 10 },
-    { "id": "canvas-unit", "nameZh": "画布单测", "kind": "product", "cmd": ["mise", "run", "test:canvas"], "timeoutMin": 25 },
+    { "id": "canvas-unit", "nameZh": "画布单测", "kind": "product", "cmd": ["mise", "run", "test:canvas"], "timeoutMin": 25,
+      "skipWhenOnlyChanged": {
+        "paths": ["*.md", "docs/**/*.md", "modules/shared/**/*.md", "modules/panel/**/*.md", "modules/shared/**/*.test.*", "modules/shared/**/__tests__/**", "modules/panel/**/*.test.*", "modules/panel/**/__tests__/**", "scripts/**/*.test.*"],
+        "reasonZh": "只改了画布模块以外的测试文件或说明文档：画布单测不导入、不读取这些文件，这次不跑"
+      } },
     { "id": "panel-unit", "nameZh": "面板单测", "kind": "product", "cmd": ["mise", "run", "test:panel"], "timeoutMin": 10 },
     { "id": "shared-unit", "nameZh": "共享服务单测", "kind": "product", "cmd": ["mise", "run", "test:shared"], "timeoutMin": 10 },
     { "id": "verify-canvas", "nameZh": "画布约束检查", "kind": "quality", "cmd": ["mise", "run", "verify:canvas"], "timeoutMin": 10 },

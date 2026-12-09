@@ -55,6 +55,7 @@ export function loadProfile(name) {
     if (!s.id || !s.nameZh || !STEP_KINDS.has(s.kind) || !Array.isArray(s.cmd) || s.cmd.length === 0) {
       throw new Error(`profile ${name} 的 step 字段不完整：${JSON.stringify(s)}`)
     }
+    validateChangeScope(name, s)
   }
   if (!prof.steps.some((s) => s.kind === 'setup')) throw new Error(`profile ${name} 缺少 setup 步骤`)
   validateDimensions(name, prof)
@@ -92,6 +93,15 @@ export function validateTestReport(report) {
 }
 
 // covers / notApplicable / pathHints 里的维度必须属于 ming-qa 的 29 项；同一维度不能既声明不适用又被某步覆盖
+// skipWhenOnlyChanged（nightly applyChangeScope）：{ paths: 非空的 glob 列表, reasonZh: 中文理由 }；安装步骤不能跳
+export function validateChangeScope(name, s) {
+  const scope = s.skipWhenOnlyChanged
+  if (scope == null) return
+  const ok = typeof scope === 'object' && Array.isArray(scope.paths) && scope.paths.length > 0
+    && scope.paths.every((p) => typeof p === 'string' && p.trim() !== '') && typeof scope.reasonZh === 'string' && scope.reasonZh.trim() !== ''
+  if (!ok) throw new Error(`profile ${name} 的步骤 ${s.id} skipWhenOnlyChanged 要写成 { paths: [glob…], reasonZh: "…" }`)
+  if (s.kind === 'setup') throw new Error(`profile ${name} 的安装步骤 ${s.id} 不能按改动范围跳过`)
+}
 export function validateDimensions(name, prof) {
   const bad = (k) => !DIMENSION_KEYS.has(k)
   const na = Object.keys(prof.notApplicable ?? {})
