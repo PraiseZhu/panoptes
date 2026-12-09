@@ -8,6 +8,8 @@
   },
   "steps": [
     { "id": "install", "nameZh": "安装画布依赖", "kind": "setup", "cmd": ["mise", "run", "install:canvas"], "timeoutMin": 15 },
+    { "id": "design-system-unit", "nameZh": "设计系统单测", "kind": "product", "cmd": ["mise", "run", "test:design-system"], "timeoutMin": 10 },
+    { "id": "verify-design-system", "nameZh": "设计系统约束检查", "kind": "quality", "cmd": ["mise", "run", "verify:design-system"], "timeoutMin": 10 },
     { "id": "canvas-unit", "nameZh": "画布单测", "kind": "product", "cmd": ["mise", "run", "test:canvas"], "timeoutMin": 25 },
     { "id": "panel-unit", "nameZh": "面板单测", "kind": "product", "cmd": ["mise", "run", "test:panel"], "timeoutMin": 10 },
     { "id": "shared-unit", "nameZh": "共享服务单测", "kind": "product", "cmd": ["mise", "run", "test:shared"], "timeoutMin": 10 },
