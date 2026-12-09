@@ -24,10 +24,10 @@ async function run({ v, aiTests = [], e = entry() }) {
   return { out, chat }
 }
 
-test('复核默认用 Opus', async () => {
+test('复核默认用白名单复核模型', async () => {
   const { chat } = await run({ v: 'not-reachable' })
-  assert.equal(N.VERIFY_MODEL, 'anthropic/claude-opus-5-5')
-  assert.ok(chat.models.length && chat.models.every((m) => m === 'anthropic/claude-opus-5-5'))
+  assert.equal(N.VERIFY_MODEL, 'xiaomi/mimo-v2.6-pro')
+  assert.ok(chat.models.length && chat.models.every((m) => m === 'xiaomi/mimo-v2.6-pro'))
 })
 
 test('Opus 证实 → 进 findings（confirmed_by opus）', async () => {

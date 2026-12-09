@@ -25,7 +25,7 @@ async function run(v, aiTests) {
 
 test('Opus 证实 + 复现测试 → P0 进 findings，发作者', async () => {
   const { out, chat } = await run('reachable', [repro])
-  assert.ok(chat.models.every((m) => m === 'anthropic/claude-opus-5-5'))
+  assert.ok(chat.models.every((m) => m === 'xiaomi/mimo-v2.6-pro'))
   assert.equal(out.findings[0].severity, 'P0')
   assert.deepEqual(out.findings[0].verification.confirmed_by, ['opus', 'repro-test'])
   assert.equal(notifiable(out.findings[0], { newNotice: true }), true)

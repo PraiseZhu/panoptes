@@ -112,92 +112,109 @@ def auto_deploy(
             _append_log(log_path, f"action={result['action']} reason={result.get('reason', '')}")
         return result
 
-    rc, branch, err = git_fn(repo_dir, "rev-parse", "--abbrev-ref", "HEAD")
-    if rc != 0 or branch != "main":
-        return finish({"action": "skip", "reason": f"not_on_main:{branch or err}"})
-
-    rc, dirty, _ = git_fn(repo_dir, "status", "--porcelain", "--untracked-files=no")
-    if rc != 0 or dirty:
-        return finish({"action": "skip", "reason": "dirty_tree"})
-
-    rc, _, err = git_fn(repo_dir, "fetch", "-q", "origin", "main")
-    if rc != 0:
-        return finish({"action": "error", "reason": f"fetch_failed:{err[:120]}"})
-
-    rc1, head, _ = git_fn(repo_dir, "rev-parse", "HEAD")
-    rc2, target, _ = git_fn(repo_dir, "rev-parse", "origin/main")
-    if rc1 != 0 or rc2 != 0 or not head or not target:
-        return finish({"action": "error", "reason": "rev_parse_failed"})
-    if head == target:
-        return {"action": "noop", "reason": "up_to_date", "old_sha": head, "new_sha": target}
-
-    rc, _, _ = git_fn(repo_dir, "merge-base", "--is-ancestor", "HEAD", "origin/main")
-    if rc != 0:
-        return finish({"action": "error", "reason": "diverged", "old_sha": head, "new_sha": target})
-
-    get_tok = token_info_fn or (lambda: ghtoken.token_info(target_repo))
-    try:
-        tok_info = get_tok()
-    except Exception as e:
-        return finish({"action": "error", "reason": f"no_credential:{e.__class__.__name__}", "old_sha": head, "new_sha": target})
-
-    get_runs = ci_runs_fn or (lambda sha, tok: fetch_ci_runs(target_repo, sha, tok))
-    try:
-        runs = get_runs(target, tok_info["token"])
-    except urllib.error.HTTPError as e:
-        if e.code == 401:
-            try:
-                ghtoken.invalidate(target_repo)
-            except Exception:
-                pass
-            try:
-                tok_info = get_tok()
-                runs = get_runs(target, tok_info["token"])
-            except Exception as e2:
-                return finish({"action": "error", "reason": f"ci_query_failed:{e2.__class__.__name__}", "old_sha": head, "new_sha": target})
-        else:
-            return finish({"action": "error", "reason": f"ci_query_failed:HTTPError_{e.code}", "old_sha": head, "new_sha": target})
-    except Exception as e:
-        return finish({"action": "error", "reason": f"ci_query_failed:{e.__class__.__name__}", "old_sha": head, "new_sha": target})
-
-    ok_ci, ci_why = ci_all_green(runs)
-    if not ok_ci:
-        return finish({"action": "skip", "reason": f"ci_not_green:{ci_why}", "old_sha": head, "new_sha": target})
-
     lock_dir = os.path.join(data_dir, "argus-root")
     os.makedirs(lock_dir, exist_ok=True)
-    held = []
+    deploy_lock = open(os.path.join(lock_dir, "auto-deploy.lock"), "a", encoding="utf-8")
     try:
-        for lock_name in ("catch-up.lock", "nightly.lock"):
-            fh = open(os.path.join(lock_dir, lock_name), "a", encoding="utf-8")
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                fh.close()
-                return finish({"action": "skip", "reason": f"qa_busy:{lock_name}", "old_sha": head, "new_sha": target})
-            held.append(fh)
-        rc, _, err = git_fn(repo_dir, "merge", "-q", "--ff-only", "origin/main")
+        try:
+            fcntl.flock(deploy_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return finish({"action": "skip", "reason": "deploy_busy"})
+
+        rc, branch, err = git_fn(repo_dir, "rev-parse", "--abbrev-ref", "HEAD")
+        if rc != 0 or branch != "main":
+            return finish({"action": "skip", "reason": f"not_on_main:{branch or err}"})
+
+        rc, dirty, _ = git_fn(repo_dir, "status", "--porcelain", "--untracked-files=no")
+        if rc != 0 or dirty:
+            return finish({"action": "skip", "reason": "dirty_tree"})
+
+        rc, _, err = git_fn(repo_dir, "fetch", "-q", "origin", "main")
+        if rc != 0:
+            return finish({"action": "error", "reason": f"fetch_failed:{err[:120]}"})
+
+        rc1, head, _ = git_fn(repo_dir, "rev-parse", "HEAD")
+        rc2, target, _ = git_fn(repo_dir, "rev-parse", "origin/main")
+        if rc1 != 0 or rc2 != 0 or not head or not target:
+            return finish({"action": "error", "reason": "rev_parse_failed"})
+        if head == target:
+            return {"action": "noop", "reason": "up_to_date", "old_sha": head, "new_sha": target}
+
+        rc, _, _ = git_fn(repo_dir, "merge-base", "--is-ancestor", "HEAD", target)
+        if rc != 0:
+            return finish({"action": "error", "reason": "diverged", "old_sha": head, "new_sha": target})
+
+        get_tok = token_info_fn or (lambda: ghtoken.token_info(target_repo))
+        try:
+            tok_info = get_tok()
+        except Exception as e:
+            return finish({"action": "error", "reason": f"no_credential:{e.__class__.__name__}", "old_sha": head, "new_sha": target})
+
+        get_runs = ci_runs_fn or (lambda sha, tok: fetch_ci_runs(target_repo, sha, tok))
+        try:
+            runs = get_runs(target, tok_info["token"])
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                try:
+                    ghtoken.invalidate(target_repo)
+                except Exception:
+                    pass
+                try:
+                    tok_info = get_tok()
+                    runs = get_runs(target, tok_info["token"])
+                except Exception as e2:
+                    return finish({"action": "error", "reason": f"ci_query_failed:{e2.__class__.__name__}", "old_sha": head, "new_sha": target})
+            else:
+                return finish({"action": "error", "reason": f"ci_query_failed:HTTPError_{e.code}", "old_sha": head, "new_sha": target})
+        except Exception as e:
+            return finish({"action": "error", "reason": f"ci_query_failed:{e.__class__.__name__}", "old_sha": head, "new_sha": target})
+
+        ok_ci, ci_why = ci_all_green(runs)
+        if not ok_ci:
+            return finish({"action": "skip", "reason": f"ci_not_green:{ci_why}", "old_sha": head, "new_sha": target})
+
+        held = []
+        try:
+            for lock_name in ("catch-up.lock", "nightly.lock"):
+                fh = open(os.path.join(lock_dir, lock_name), "a", encoding="utf-8")
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    fh.close()
+                    return finish({"action": "skip", "reason": f"qa_busy:{lock_name}", "old_sha": head, "new_sha": target})
+                held.append(fh)
+            # Fast-forward ONLY to the exact CI-verified `target` SHA (never symbolic `origin/main`,
+            # which an overlapping `git fetch` could have advanced to an unverified commit).
+            rc, _, err = git_fn(repo_dir, "merge", "-q", "--ff-only", target)
+            rc_after, deployed_sha, _ = git_fn(repo_dir, "rev-parse", "HEAD") if rc == 0 else (1, "", "")
+        finally:
+            for fh in held:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+        if rc != 0:
+            return finish({"action": "error", "reason": f"ff_only_failed:{err[:120]}", "old_sha": head, "new_sha": target})
+        if rc_after != 0 or deployed_sha != target:
+            return finish({"action": "error", "reason": f"unexpected_head:{deployed_sha or 'unknown'}!=expected:{target}", "old_sha": head, "new_sha": deployed_sha or target})
+
+        pub = publish_fn or (lambda sha: _publish_status(target_repo, sha, tok_info))
+        status_ok, status_why = pub(deployed_sha)
+        res = {
+            "action": "deployed",
+            "old_sha": head,
+            "new_sha": deployed_sha,
+            "status_published": bool(status_ok),
+            "status_reason": status_why,
+            "reason": f"{head[:7]}->{deployed_sha[:7]} status={'ok' if status_ok else status_why}",
+        }
+        return finish(res)
     finally:
-        for fh in held:
-            try:
-                fh.close()
-            except OSError:
-                pass
-
-    if rc != 0:
-        return finish({"action": "error", "reason": f"ff_only_failed:{err[:120]}", "old_sha": head, "new_sha": target})
-
-    pub = publish_fn or (lambda sha: _publish_status(target_repo, sha, tok_info))
-    status_ok, status_why = pub(target)
-    res = {
-        "action": "deployed",
-        "old_sha": head,
-        "new_sha": target,
-        "status_published": bool(status_ok),
-        "status_reason": status_why,
-        "reason": f"{head[:7]}->{target[:7]} status={'ok' if status_ok else status_why}",
-    }
-    return finish(res)
+        try:
+            deploy_lock.close()
+        except OSError:
+            pass
 
 
 def _publish_status(target_repo, sha, tok_info):

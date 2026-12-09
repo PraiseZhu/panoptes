@@ -139,12 +139,35 @@ apt_get() {
     return "$rc"
   done
 }
+# Vixie cron (Ubuntu cron 3.0pl1) rejects the entire /etc/cron.d/* file if any command field exceeds 998 characters.
+CRON_CMD_MAX_LEN=998
+cron_cmd_too_long() {
+  local line cmd len
+  while IFS= read -r line; do
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# || "$line" =~ ^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*= ]] && continue
+    # /etc/cron.d/* schedule line: 5 time fields + user field + command field
+    if [[ "$line" =~ ^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+(.*)$ ]]; then
+      cmd="${BASH_REMATCH[1]}"
+      len=${#cmd}
+      if (( len > CRON_CMD_MAX_LEN )); then
+        printf '%d' "$len"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
 install_cron_file() {
-  local label="$1" src="$2" dst="$3"
+  local label="$1" src="$2" dst="$3" rendered bad_len
   is_canonical || { log "not the canonical checkout ($PANOPTES_DIR != $CANONICAL_DIR): skipping $dst"; return 0; }
   mkdir -p "$QA_HOME/argus-root/logs"
+  rendered="$(render_cron_template "$src")" || return 1
+  if bad_len="$(cron_cmd_too_long <<<"$rendered")"; then
+    log "$label: command field is ${bad_len} chars (exceeds Vixie cron limit ${CRON_CMD_MAX_LEN}); refusing to install $dst"
+    return 1
+  fi
   log "$label → $dst"
-  render_cron_template "$src" | ${SUDO:-} tee "$dst.tmp" >/dev/null \
+  printf '%s\n' "$rendered" | ${SUDO:-} tee "$dst.tmp" >/dev/null \
     && ${SUDO:-} chmod 644 "$dst.tmp" \
     && ${SUDO:-} mv "$dst.tmp" "$dst"
 }
@@ -275,14 +298,24 @@ check_all() {
   [[ -d "$QA_HOME/argus-root/logs" ]] \
     || { echo "missing: qa-logs — $QA_HOME/argus-root/logs absent (required for cron log redirection)"; bad=1; }
   if (( shared )); then
+    local bad_len
     if [[ "$WANT_TIMER" != 0 ]]; then
       { [[ -f "$CRON_SRC" ]] && cmp -s <(render_cron) "$CRON_FILE"; } || { echo "missing: catch-up-timer — $CRON_FILE absent or differs from scripts/catch-up.cron"; bad=1; }
+      if [[ -f "$CRON_SRC" ]] && bad_len="$(render_cron | cron_cmd_too_long)"; then
+        echo "missing: catch-up-timer-length — rendered command field is ${bad_len} chars (> ${CRON_CMD_MAX_LEN} cron limit)"; bad=1
+      fi
     fi
     if [[ "$WANT_NIGHTLY_TIMER" != 0 ]]; then
       { [[ -f "$NIGHTLY_CRON_SRC" ]] && cmp -s <(render_nightly_cron) "$NIGHTLY_CRON_FILE"; } || { echo "missing: nightly-timer — $NIGHTLY_CRON_FILE absent or differs from scripts/nightly.cron"; bad=1; }
+      if [[ -f "$NIGHTLY_CRON_SRC" ]] && bad_len="$(render_nightly_cron | cron_cmd_too_long)"; then
+        echo "missing: nightly-timer-length — rendered command field is ${bad_len} chars (> ${CRON_CMD_MAX_LEN} cron limit)"; bad=1
+      fi
     fi
     if [[ "$WANT_AUTODEPLOY_TIMER" != 0 ]]; then
       { [[ -f "$AUTODEPLOY_CRON_SRC" ]] && cmp -s <(render_autodeploy_cron) "$AUTODEPLOY_CRON_FILE"; } || { echo "missing: autodeploy-timer — $AUTODEPLOY_CRON_FILE absent or differs from scripts/autodeploy.cron"; bad=1; }
+      if [[ -f "$AUTODEPLOY_CRON_SRC" ]] && bad_len="$(render_autodeploy_cron | cron_cmd_too_long)"; then
+        echo "missing: autodeploy-timer-length — rendered command field is ${bad_len} chars (> ${CRON_CMD_MAX_LEN} cron limit)"; bad=1
+      fi
     fi
     if [[ "$WANT_TIMER" != 0 || "$WANT_NIGHTLY_TIMER" != 0 || "$WANT_AUTODEPLOY_TIMER" != 0 ]]; then
       pgrep -x cron >/dev/null || { echo "missing: cron-daemon — cron is not running"; bad=1; }

@@ -194,6 +194,55 @@ class TestAutoDeploy(unittest.TestCase):
         self.assertEqual(invalidated, ["PraiseZhu/panoptes"])
         self.assertEqual(calls, {"tok": 2, "runs": 2})
 
+    def test_fast_forwards_only_to_verified_sha_even_if_origin_main_advances(self):
+        sha2 = self.push_v2()
+        published = []
+
+        def ci_runs_with_concurrent_origin_advance(sha, tok):
+            self.assertEqual(sha, sha2)
+            # Simulate an overlapping `git fetch` advancing origin/main to an unverified sha3
+            with open(os.path.join(self.author, "a.txt"), "w") as f:
+                f.write("v3-unverified\n")
+            run_git(self.author, "add", "a.txt")
+            run_git(self.author, "-c", "commit.gpgsign=false", "commit", "-m", "v3-unverified")
+            run_git(self.author, "push", "origin", "main")
+            run_git(self.work, "fetch", "-q", "origin", "main")
+            return [{"name": "CI", "status": "completed", "conclusion": "success"}]
+
+        res = AD.auto_deploy(
+            panoptes_dir=self.work,
+            qa_home=self.qa,
+            token_info_fn=self.tok_info,
+            ci_runs_fn=ci_runs_with_concurrent_origin_advance,
+            publish_fn=lambda sha: published.append(sha) or (True, None),
+        )
+        sha3 = run_git(self.work, "rev-parse", "origin/main")
+        self.assertNotEqual(sha2, sha3)
+        self.assertEqual(res["action"], "deployed")
+        self.assertEqual(res["new_sha"], sha2)
+        self.assertEqual(run_git(self.work, "rev-parse", "HEAD"), sha2, "must NOT fast-forward to unverified origin/main sha3")
+        self.assertEqual(published, [sha2])
+
+    def test_skips_when_another_auto_deploy_holds_deploy_lock(self):
+        self.push_v2()
+        lock_dir = os.path.join(self.qa, "argus-root")
+        os.makedirs(lock_dir, exist_ok=True)
+        with open(os.path.join(lock_dir, "auto-deploy.lock"), "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                res = AD.auto_deploy(
+                    panoptes_dir=self.work,
+                    qa_home=self.qa,
+                    token_info_fn=self.tok_info,
+                    ci_runs_fn=lambda sha, tok: self.fail("must not query CI while deploy lock held"),
+                    publish_fn=lambda sha: self.fail("must not publish while deploy lock held"),
+                )
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+        self.assertEqual(res["action"], "skip")
+        self.assertEqual(res["reason"], "deploy_busy")
+        self.assertEqual(run_git(self.work, "rev-parse", "HEAD"), self.sha1)
+
 
 if __name__ == "__main__":
     unittest.main()

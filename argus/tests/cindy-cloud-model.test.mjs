@@ -7,12 +7,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 process.env.ARGUS_ROOT ??= mkdtempSync(join(tmpdir(), 'argus-cc-model-'))
+process.env.ARGUS_VERIFY_CACHE_DIR ??= join(process.env.ARGUS_ROOT, 'verify-cache')
 delete process.env.ARGUS_LLM_MODEL
+delete process.env.ARGUS_VERIFY_MODEL
+delete process.env.PANOPTES_MACHINE
 
 const { DEFAULT_LLM_MODEL, resolveLlmModel, reasoningEffortFor } = await import('../src/config.mjs')
 const { analyzePr } = await import('../src/ai.mjs')
 const { generateTargetedTests } = await import('../src/aitests.mjs')
 const { chat, codeReview, LLM_MODEL, REVIEW_FALLBACK_MODEL } = await import('../src/mingqa.mjs')
+const { VERIFY_MODEL, resolveVerifyModel, verifyReviewP1s } = await import('../src/nightly.mjs')
 
 const secrets = { ARGUS_LLM_BASE_URL: 'https://llm-api.cindy.com.cn/v1', ARGUS_LLM_API_KEY: 'sk-test-key' }
 const db = { prepare: () => ({ get: () => ({ calls: 0, tokens: 0 }), run: () => {}, all: () => [] }) }
@@ -118,5 +122,55 @@ test('ARGUS_LLM_MODEL 覆盖 ai / aitests / mingqa；网关 400 拒绝 reasoning
   } finally {
     if (prev === undefined) delete process.env.ARGUS_LLM_MODEL
     else process.env.ARGUS_LLM_MODEL = prev
+  }
+})
+
+test('未设 PANOPTES_MACHINE 且未设 ARGUS_VERIFY_MODEL 时，复核模型默认仍在 CindyCloud 白名单内且不请求 Claude/OpenAI/Google', async () => {
+  const WHITELIST_PREFIXES = ['deepseek/', 'xiaomi/', 'qwen/', 'glm/', 'zhipu/', 'moonshot/', 'kimi/', 'minimax/']
+  const isWhitelisted = (m) => WHITELIST_PREFIXES.some((p) => m.startsWith(p))
+  const isForbidden = (m) => /^(anthropic|openai|google)\//.test(m)
+
+  const prevMachine = process.env.PANOPTES_MACHINE
+  const prevVerify = process.env.ARGUS_VERIFY_MODEL
+  try {
+    delete process.env.PANOPTES_MACHINE
+    delete process.env.ARGUS_VERIFY_MODEL
+
+    assert.equal(VERIFY_MODEL, 'xiaomi/mimo-v2.6-pro')
+    assert.ok(isWhitelisted(VERIFY_MODEL) && !isForbidden(VERIFY_MODEL), `VERIFY_MODEL must be whitelisted: ${VERIFY_MODEL}`)
+    assert.equal(resolveVerifyModel({}), 'xiaomi/mimo-v2.6-pro')
+    assert.equal(resolveVerifyModel({ ARGUS_VERIFY_MODEL: '' }), 'xiaomi/mimo-v2.6-pro')
+    assert.equal(resolveVerifyModel({ ARGUS_VERIFY_MODEL: 'qwen/qwen4-max' }), 'qwen/qwen4-max')
+
+    const seen = []
+    const out = { findings: [], pending_verification: [], quota_capped: [], ai_tests: { tests: [] } }
+    const reader = { read: (p) => ({ ok: true, path: p, start: 1, end: 10, text: `${p}\n1: x` }), grep: () => ({ ok: true, text: '' }), ls: () => ({ ok: true, text: '' }) }
+    const fakeChat = async ({ model }) => {
+      seen.push(model)
+      return { ok: true, model, tokens: 1, json: { action: 'final', verdict: 'not-reachable', reasoning: 'ok' } }
+    }
+    const e = { source: 'code-review', test_backed: false, check_id: 'code-review', severity: 'P1', llm_severity: 'P1', verdict: 'CONFIRMED', title: 't', file: 'src/a.ts', line: 1, fingerprint: 'fp-cc-verify-default', evidence: {} }
+    await verifyReviewP1s({
+      entries: [e], out, repo: 'xindong/cindy-mivo-plugin', pr: { number: 1, title: 't' }, sha: 'b'.repeat(40),
+      profile: {}, secrets, health: { llm_errors: [], notes: [] }, number: 1, quota, opts: { freshReview: true },
+      prDiff: { files: [] }, handoffRaw: null, rulingsText: '', deps: { chat: fakeChat, reader },
+    })
+    assert.ok(seen.length >= 1, 'verifyReviewP1s must invoke chat')
+    assert.ok(seen.every((m) => isWhitelisted(m) && !isForbidden(m)), `unexpected non-whitelist verify model: ${seen.join(', ')}`)
+
+    // ARGUS_VERIFY_MODEL override still works
+    process.env.ARGUS_VERIFY_MODEL = 'qwen/qwen4-max'
+    seen.length = 0
+    await verifyReviewP1s({
+      entries: [{ ...e, fingerprint: 'fp-cc-verify-override' }], out, repo: 'xindong/cindy-mivo-plugin', pr: { number: 1, title: 't' }, sha: 'c'.repeat(40),
+      profile: {}, secrets, health: { llm_errors: [], notes: [] }, number: 1, quota, opts: { freshReview: true },
+      prDiff: { files: [] }, handoffRaw: null, rulingsText: '', deps: { chat: fakeChat, reader },
+    })
+    assert.deepEqual(seen, ['qwen/qwen4-max'])
+  } finally {
+    if (prevMachine === undefined) delete process.env.PANOPTES_MACHINE
+    else process.env.PANOPTES_MACHINE = prevMachine
+    if (prevVerify === undefined) delete process.env.ARGUS_VERIFY_MODEL
+    else process.env.ARGUS_VERIFY_MODEL = prevVerify
   }
 })

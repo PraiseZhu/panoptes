@@ -20,7 +20,7 @@ const msgs = [{ role: 'user', content: 'reply json' }]
 
 test('anthropic verify model is sent response_format json_schema with the verify schema', async () => {
   const { bodies, fetchImpl } = capture()
-  const res = await chat({ secrets, messages: msgs, model: VERIFY_MODEL, schema: VERIFY_RESPONSE_SCHEMA, fetchImpl, sleep: async () => {} })
+  const res = await chat({ secrets, messages: msgs, model: 'anthropic/claude-opus-5-5', schema: VERIFY_RESPONSE_SCHEMA, fetchImpl, sleep: async () => {} })
   assert.equal(res.ok, true)
   assert.equal(bodies.length, 1)
   assert.equal(bodies[0].response_format.type, 'json_schema')
@@ -38,7 +38,7 @@ test('verifyReviewFinding passes the verify schema to chat', async () => {
 })
 
 test('non-anthropic models keep response_format json_object', async () => {
-  for (const model of [LLM_MODEL, REVIEW_FALLBACK_MODEL, 'openai/gpt-6-luna']) {
+  for (const model of [LLM_MODEL, REVIEW_FALLBACK_MODEL, VERIFY_MODEL, 'openai/gpt-6-luna']) {
     const { bodies, fetchImpl } = capture()
     await chat({ secrets, messages: msgs, model, schema: VERIFY_RESPONSE_SCHEMA, fetchImpl, sleep: async () => {} })
     assert.deepEqual(bodies[0].response_format, { type: 'json_object' })

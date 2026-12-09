@@ -4,4 +4,6 @@
 # Publishes commit status `panoptes/deployed` via Praise QA App injected by `agent-secret run` (no secrets on disk).
 SHELL=/bin/bash
 PATH=/usr/local/bin:/usr/bin:/bin
-*/10 * * * * @USER@ QA_HOME=@QA_HOME@ PANOPTES_DIR=@PANOPTES_DIR@ @AGENT_SECRET_BIN@ run GITHUB_PRAISE_QA_APP_ID GITHUB_PRAISE_QA_APP_KEY -- python3 @PANOPTES_DIR@/scripts/auto-deploy.py >>@QA_HOME@/argus-root/logs/auto-deploy-cron.log 2>&1
+QA_HOME=@QA_HOME@
+PANOPTES_DIR=@PANOPTES_DIR@
+*/10 * * * * @USER@ @AGENT_SECRET_BIN@ run GITHUB_PRAISE_QA_APP_ID GITHUB_PRAISE_QA_APP_KEY -- python3 @PANOPTES_DIR@/scripts/auto-deploy.py >>@QA_HOME@/argus-root/logs/auto-deploy-cron.log 2>&1

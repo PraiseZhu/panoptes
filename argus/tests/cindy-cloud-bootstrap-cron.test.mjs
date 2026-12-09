@@ -98,29 +98,59 @@ test('SC4: catch-up / nightly / autodeploy 定时模板渲染（新仓、独立 
   assert.ok(!out.includes('LITELLM_CINDY_QA_API_KEY'), `forbidden secret name leaked:\n${out}`)
 
   const catchup = out.split('===CATCHUP===')[1].split('===NIGHTLY===')[0]
+  assert.match(catchup, /^QA_HOME=\/home\/ubuntu\/mivo-qa-cindy-mivo$/m)
+  assert.match(catchup, /^PANOPTES_AGENT_SECRET_BIN=\/usr\/local\/bin\/agent-secret$/m)
+  assert.match(catchup, /^PANOPTES_LLM_API_KEY_SECRET=LITELLM_MIVO_CHANGELOG_API_KEY$/m)
+  assert.match(catchup, /^PANOPTES_QA_SLOTS=1$/m)
+  assert.match(catchup, /^PANOPTES_ONMERGE_CONCURRENT=0$/m)
+  assert.match(catchup, /^ARGUS_MAX_PARALLEL=1$/m)
+  assert.match(catchup, /^ARGUS_UNIT_SHARDS=1$/m)
+  assert.match(catchup, /^ARGUS_LLM_MODEL=deepseek\/deepseek-flash:discount$/m)
   assert.match(catchup, /^7 \* \* \* \* ubuntu /m)
-  assert.match(catchup, /QA_HOME=\/home\/ubuntu\/mivo-qa-cindy-mivo/)
-  assert.match(catchup, /PANOPTES_AGENT_SECRET_BIN=\/usr\/local\/bin\/agent-secret/)
-  assert.match(catchup, /PANOPTES_LLM_API_KEY_SECRET=LITELLM_MIVO_CHANGELOG_API_KEY/)
   assert.match(catchup, /--repo xindong\/cindy-mivo-plugin/)
   assert.match(catchup, /\/usr\/local\/bin\/agent-secret run GITHUB_PRAISE_QA_APP_ID GITHUB_PRAISE_QA_APP_KEY LITELLM_CINDY_BASE_URL LITELLM_MIVO_CHANGELOG_API_KEY -- /)
   assert.ok(!catchup.includes('agent-secret run GITHUB_PRAISE_QA_APP_ID GITHUB_PRAISE_QA_APP_KEY LITELLM_CINDY_BASE_URL LITELLM_MIVO_CHANGELOG_API_KEY GITHUB_PACKAGES_READ_TOKEN'), 'GITHUB_PACKAGES_READ_TOKEN must not be injected into outer cron')
-  assert.match(catchup, /PANOPTES_QA_SLOTS=1 PANOPTES_ONMERGE_CONCURRENT=0 ARGUS_MAX_PARALLEL=1 ARGUS_UNIT_SHARDS=1/)
-  assert.match(catchup, /ARGUS_LLM_MODEL=deepseek\/deepseek-flash:discount/)
 
   const nightly = out.split('===NIGHTLY===')[1].split('===AUTODEPLOY===')[0]
+  assert.match(nightly, /^PANOPTES_QA_SLOTS=1$/m)
+  assert.match(nightly, /^PANOPTES_ONMERGE_CONCURRENT=0$/m)
+  assert.match(nightly, /^ARGUS_MAX_PARALLEL=1$/m)
+  assert.match(nightly, /^ARGUS_UNIT_SHARDS=1$/m)
   assert.match(nightly, /^15 \* \* \* \* ubuntu \[ "\$\(TZ=Asia\/Shanghai date \+\\%H\)" = "02" \] && /m)
   assert.match(nightly, /--repo xindong\/cindy-mivo-plugin/)
   assert.match(nightly, /--burst-cutoff 07:30/)
   assert.match(nightly, /\/usr\/local\/bin\/agent-secret run GITHUB_PRAISE_QA_APP_ID GITHUB_PRAISE_QA_APP_KEY LITELLM_CINDY_BASE_URL LITELLM_MIVO_CHANGELOG_API_KEY -- /)
-  assert.match(nightly, /PANOPTES_QA_SLOTS=1 PANOPTES_ONMERGE_CONCURRENT=0 ARGUS_MAX_PARALLEL=1 ARGUS_UNIT_SHARDS=1/)
 
   const autodeploy = out.split('===AUTODEPLOY===')[1]
+  assert.match(autodeploy, /^QA_HOME=\/home\/ubuntu\/mivo-qa-cindy-mivo$/m)
+  assert.match(autodeploy, /^PANOPTES_DIR=\/home\/ubuntu\/panoptes$/m)
   assert.match(autodeploy, /^\*\/10 \* \* \* \* ubuntu /m)
   assert.match(autodeploy, /\/usr\/local\/bin\/agent-secret run GITHUB_PRAISE_QA_APP_ID GITHUB_PRAISE_QA_APP_KEY -- python3 \/home\/ubuntu\/panoptes\/scripts\/auto-deploy\.py/)
 
-  // P1-1 regression guard: custom deployment params rendered into catch-up.cron pass through to run-nightly.sh,
-  // so bootstrap-box.sh re-rendering under those env vars produces byte-identical cron files (zero overwrite).
+  // Vixie cron 3.0pl1 (Ubuntu) rejects any /etc/cron.d/* file whose command field exceeds 998 characters.
+  const extractCmdField = (text, label) => {
+    const schedLines = text.split('\n').filter((l) => l.trim() && !l.trim().startsWith('#') && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(l.trim()))
+    assert.equal(schedLines.length, 1, `${label}: expected exactly 1 schedule line, got ${schedLines.length}`)
+    const m = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.*)$/.exec(schedLines[0])
+    assert.ok(m, `${label}: malformed /etc/cron.d schedule line: ${schedLines[0]}`)
+    return m[1]
+  }
+  for (const [label, body] of [['catch-up.cron', catchup], ['nightly.cron', nightly], ['autodeploy.cron', autodeploy]]) {
+    const cmdField = extractCmdField(body, label)
+    assert.ok(cmdField.length <= 998, `${label} command field is ${cmdField.length} chars (> 998 Vixie cron limit): ${cmdField}`)
+    assert.ok(cmdField.length <= 700, `${label} command field is ${cmdField.length} chars (needs generous margin below 998)`)
+  }
+
+  // cron_cmd_too_long detects an overlong (>998 char) command field
+  const overlongCheck = spawnSync('bash', ['-c', `
+    PANOPTES_BOOTSTRAP_LIB=1 . "${BOOTSTRAP}"
+    printf '7 * * * * ubuntu %s\\n' "$(printf 'x%.0s' {1..999})" | cron_cmd_too_long
+  `], { encoding: 'utf8' })
+  assert.equal(overlongCheck.status, 0, 'cron_cmd_too_long must return 0 (true) for 999-char command field')
+  assert.equal(overlongCheck.stdout.trim(), '999')
+
+  // P1-1 regression guard: custom deployment params rendered into catch-up.cron (as top-level cron env vars)
+  // pass through to run-nightly.sh, so bootstrap-box.sh re-rendering produces byte-identical cron files (zero overwrite).
   const customVars = {
     PANOPTES_USER: 'customqa',
     PANOPTES_HOME: '/srv/customqa',
@@ -145,13 +175,13 @@ test('SC4: catch-up / nightly / autodeploy 定时模板渲染（新仓、独立 
   `], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: '/srv/customqa', ...customVars } })
   assert.equal(rCustom.status, 0, rCustom.stderr)
 
-  const cronLine = spawnSync('bash', ['-c', `grep '^7 ' "${dir}/c1"`], { encoding: 'utf8' }).stdout.trim()
+  const cronEnvLines = spawnSync('bash', ['-c', `grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "${dir}/c1"`], { encoding: 'utf8' }).stdout.trim().split('\n')
   const kvPairs = {}
-  for (const tok of cronLine.split(/\s+/)) {
-    const m = /^([A-Z0-9_]+)=(.+)$/.exec(tok)
-    if (m) kvPairs[m[1]] = m[2]
+  for (const line of cronEnvLines) {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line)
+    if (m && m[1] !== 'SHELL' && m[1] !== 'PATH') kvPairs[m[1]] = m[2]
   }
-  // Re-render using ONLY env vars propagated by the cron line (plus PANOPTES_DIR/CANONICAL_DIR known by run-nightly.sh)
+  // Re-render using ONLY env vars propagated by the cron file (plus PANOPTES_DIR/CANONICAL_DIR known by run-nightly.sh)
   const rReplay = spawnSync('bash', ['-c', `
     PANOPTES_BOOTSTRAP_LIB=1 . "${BOOTSTRAP}"
     CRON_SRC="${ROOT}/scripts/catch-up.cron"

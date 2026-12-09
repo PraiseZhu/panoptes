@@ -390,6 +390,7 @@ export ARGUS_MINGQA_DIR="${ARGUS_MINGQA_DIR:-$PANOPTES_DIR/ming-qa}"
 export ARGUS_PYTHON="${ARGUS_PYTHON:-$QA_HOME/.venv/bin/python}"
 export ARGUS_LLM_MODEL="${ARGUS_LLM_MODEL:-deepseek/deepseek-flash:discount}"
 export ARGUS_REVIEW_FALLBACK_MODEL="${ARGUS_REVIEW_FALLBACK_MODEL:-xiaomi/mimo-v2.6-pro}"
+export ARGUS_VERIFY_MODEL="${ARGUS_VERIFY_MODEL:-xiaomi/mimo-v2.6-pro}"
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$QA_HOME/cache/ms-playwright}"
 # Make mise binary & data dir visible to runner.mjs (including inside bwrap sandbox)
 MISE_BIN_DEFAULT="${PANOPTES_MISE_BIN:-$HOME/.local/bin/mise}"
